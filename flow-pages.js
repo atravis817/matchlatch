@@ -99,14 +99,15 @@ document.getElementById("closet-new-look")?.addEventListener("click",()=>window.
 "use strict";
 const root=document.getElementById("screen-account");
 if(!root)return;
-const pages={home:"Me",appearance:"Appearance",preferences:"My style",account:"My account",privacy:"Privacy & data"};
+const pages={home:"Me",appearance:"Appearance",preferences:"Feel You · My style","feel-you":"Feel You · My style",account:"My account",privacy:"Privacy & data"};
 const bar=document.createElement("div");bar.id="me-page-bar";bar.className="me-page-bar";
 const heading=root.querySelector(".library-top");heading?.after(bar);
 const route=()=>{
  const parts=(location.hash||"").slice(1).split("/");
- return parts[0]==="me"&&Object.hasOwn(pages,parts[1])?parts[1]:"home";
+ return parts[0]==="me"&&Object.hasOwn(pages,parts[1])?(parts[1]==="feel-you"?"preferences":parts[1]):"home";
 };
 function open(view="home",push=true){
+ if(view==="feel-you")view="preferences";
  if(!Object.hasOwn(pages,view))view="home";
  root.dataset.meView=view;
  bar.replaceChildren();

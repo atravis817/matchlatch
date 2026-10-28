@@ -1,6 +1,10 @@
 import { timingSafeEqual } from "node:crypto";
+import { clean as cleanText, session } from "../lib/catalog-server.mjs";
+import { allowRequest } from "../lib/request-limits.mjs";
+import { rpc } from "../scripts/awin-bulk.mjs";
 
-const MODEL = process.env.OPENAI_MODEL || "gpt-5.4-mini";
+const APPROVED_MODEL = "gpt-5.4-mini";
+const MODEL = process.env.OPENAI_MODEL || APPROVED_MODEL;
 const LIMIT = 2_400_000;
 
 function json(data, status = 200) {
@@ -52,9 +56,20 @@ const schema = {
 };
 
 export async function POST(request) {
+  if (process.env.VERCEL_ENV !== "preview") {
+    return json({ error: "Preview photo styling is disabled outside preview deployments." }, 403);
+  }
+  if (process.env.MATCHLATCH_SHOPIFY_FIRST_PHASE === "true") {
+    return json({ error: "Photo styling is unavailable right now." }, 403);
+  }
+
   const origin = request.headers.get("origin");
   if (origin && origin !== new URL(request.url).origin) {
     return json({ error: "Cross-origin requests are not allowed." }, 403);
+  }
+
+  if (!allowRequest(request, "analyze", 6)) {
+    return json({ error: "Too many photo analysis requests. Please wait a minute and try again." }, 429);
   }
 
   const apiKey = process.env.OPENAI_API_KEY;
@@ -66,8 +81,20 @@ export async function POST(request) {
     ];
     return json({
       error: "AI_NOT_CONFIGURED",
-      message: "Vercel configuration missing or incomplete: " + missing.join("; ") + ". Set it for Production, then redeploy."
+      message: "Vercel configuration missing or incomplete: " + missing.join("; ") + ". Set it for Preview, then redeploy."
     }, 503);
+  }
+  const activeModel = process.env.OPENAI_MODEL || APPROVED_MODEL;
+  if (activeModel !== APPROVED_MODEL) {
+    return json({
+      error: "AI_MODEL_NOT_APPROVED",
+      message: "The configured model is not approved for the metered preview budget."
+    }, 503);
+  }
+
+  const account = await session(request);
+  if (!account?.user?.id) {
+    return json({ error: "Sign in with a non-anonymous account to use AI styling." }, 401);
   }
 
   let input;
@@ -83,6 +110,10 @@ export async function POST(request) {
     return json({ error: "BETA_ACCESS_DENIED", message: "The private beta access code is incorrect." }, 403);
   }
 
+  if (input?.consent !== true) {
+    return json({ error: "Explicit photo consent is required before analysis." }, 400);
+  }
+
   const image = input?.image;
   if (typeof image !== "string" ||
       !/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(image) ||
@@ -91,7 +122,7 @@ export async function POST(request) {
   }
 
   const prefs = input?.profile && typeof input.profile === "object" ? input.profile : {};
-  const clean = (value, max = 100) => String(value ?? "").slice(0, max);
+  const clean = (value, max = 100) => cleanText(value, max);
   const budget = Math.max(25, Math.min(10000, Number(prefs.budget) || 200));
   const prompt = [
     "You are MATCHLATCH, a practical personal stylist.",
@@ -131,6 +162,38 @@ export async function POST(request) {
     "Use concise labels, style notes, descriptions and shopping search phrases."
   ].join("\n");
 
+  let reserve;
+  try {
+    reserve = await rpc("matchlatch_ai_reserve", { p_user: account.user.id }, { retries: 0, signal: request.signal });
+  } catch {
+    return json({ error: "AI usage metering is unavailable. Photo analysis was not started." }, 503);
+  }
+  const reservation = Array.isArray(reserve) ? reserve[0] : reserve;
+  if (!reservation?.allowed || !reservation?.usage_id) {
+    return json({
+      error: "AI_USAGE_LIMITED",
+      reason: reservation?.reason || "AI usage limit reached.",
+      message: "Photo analysis is currently limited by the preview usage budget."
+    }, 429);
+  }
+
+  const settle = async (outcome, inputTokens = 0, outputTokens = 0) => {
+    try {
+      const res = await rpc("matchlatch_ai_meter", {
+        p_id: reservation.usage_id,
+        p_input: inputTokens,
+        p_output: outputTokens,
+        p_outcome: outcome
+      }, { retries: 0 });
+      const row = Array.isArray(res) ? res[0] : res;
+      if (row && typeof row === "object" && row.settled === false) return false;
+      return true;
+    } catch {
+      console.error("MATCHLATCH AI usage settlement failed");
+      return false;
+    }
+  };
+
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 30000);
   let response;
@@ -142,7 +205,7 @@ export async function POST(request) {
         "authorization": "Bearer " + apiKey
       },
       body: JSON.stringify({
-        model: MODEL,
+        model: activeModel || MODEL,
         store: false,
         input: [{
           role: "user",
@@ -164,6 +227,7 @@ export async function POST(request) {
       signal: controller.signal
     });
   } catch (error) {
+    await settle("request_failed", 0, 0);
     console.error("MATCHLATCH OpenAI request failed:", error?.name || "Unknown");
     return json({ error: "The vision engine could not connect. Try again later or use Guided Styling." }, 502);
   } finally {
@@ -171,6 +235,7 @@ export async function POST(request) {
   }
 
   if (!response.ok) {
+    await settle("http_" + response.status, 0, 0);
     console.error("MATCHLATCH OpenAI HTTP status:", response.status);
     const message = response.status === 429
       ? "AI usage is temporarily limited. Check API credits or try again later."
@@ -182,6 +247,8 @@ export async function POST(request) {
 
   try {
     const result = await response.json();
+    const inputTokens = Number(result?.usage?.input_tokens);
+    const outputTokens = Number(result?.usage?.output_tokens);
     const output = (result.output || [])
       .filter(x => x.type === "message")
       .flatMap(x => x.content || [])
@@ -189,11 +256,21 @@ export async function POST(request) {
       .map(x => x.text || "")
       .join("");
     if (!output) {
+      await settle("empty_output", Number.isFinite(inputTokens) ? inputTokens : 0, Number.isFinite(outputTokens) ? outputTokens : 0);
       return json({ error: "The AI returned an empty response. Try again." }, 502);
     }
     const parsed = JSON.parse(output);
     if (!parsed.item || !Array.isArray(parsed.pieces) || parsed.pieces.length !== 3) {
+      await settle("invalid_schema", Number.isFinite(inputTokens) ? inputTokens : 0, Number.isFinite(outputTokens) ? outputTokens : 0);
       return json({ error: "The outfit response was incomplete. Try again." }, 502);
+    }
+    if (!Number.isInteger(inputTokens) || inputTokens <= 0 || !Number.isInteger(outputTokens) || outputTokens <= 0) {
+      await settle("unmetered_usage_retained", 0, 0);
+      return json({ error: "AI usage metering did not return valid token counts. Photo analysis remained capped at the reserved budget." }, 503);
+    }
+    const settledOk = await settle("completed", inputTokens, outputTokens);
+    if (!settledOk) {
+      return json({ error: "AI usage settlement could not be confirmed. Photo analysis result withheld." }, 503);
     }
     return json({
       mode: "ai",
@@ -213,19 +290,24 @@ export async function POST(request) {
       }))
     });
   } catch (error) {
+    await settle("parse_failed", 0, 0);
     console.error("MATCHLATCH parsing error:", error?.name || "Unknown");
     return json({ error: "The vision engine returned an unexpected result. Try again." }, 502);
   }
 }
 
-export function GET() {
+export function GET(request) {
+  if (process.env.VERCEL_ENV !== "preview") return json({ error: "Not found" }, 404);
+  if (request && !allowRequest(request, "analyze-status", 20)) return json({ error: "Rate limited" }, 429);
   const keyReady = Boolean(process.env.OPENAI_API_KEY);
   const betaReady = Boolean(process.env.MATCHLATCH_BETA_CODE && process.env.MATCHLATCH_BETA_CODE.length >= 16);
+  const modelApproved = (process.env.OPENAI_MODEL || APPROVED_MODEL) === APPROVED_MODEL;
   return json({
-    status: keyReady && betaReady ? "ready" : "configuration_needed",
+    status: keyReady && betaReady && modelApproved ? "ready" : "configuration_needed",
     provider: "openai",
     openaiKeyPresent: keyReady,
     betaCodePresentAndLongEnough: betaReady,
+    modelApproved,
     note: "Presence checks only. Secret values are never returned. API credit and model access are not verified by this check."
   });
 }

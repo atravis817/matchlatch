@@ -35,7 +35,7 @@ test('one Store search, Studio-first entry, account-change clearing, and fixture
  assert.ok(!index.includes('id="catalog-browse"'));assert.ok(!studio.includes("mount(document.getElementById('catalog-browse')"));
  assert.ok(index.indexOf('id="catalog-studio"')<index.indexOf('id="studio-workspace"'));
  assert.match(shell,/budget.step="0.01"/);assert.match(studio,/max.n.step='0.01'/);assert.match(shell,/preferredSize=exactSize.value.trim\(\)\|\|\(useSavedSize.checked\?storeSizeFor/);assert.match(shell,/storeState.provider=provider.value/);assert.match(shell,/Product source/);assert.match(shell,/Exact size/);assert.match(shell,/Sort products/);assert.match(shell,/nextAccountId===storeAccountId/);assert.match(shell,/searchId\+\+;controller\?\.abort/);assert.match(shell,/if\(!item.fixture&&item.saveAllowed!==false\)actions.append\(button\("Add to shortlist"/);
- const flow=readFileSync(new URL('../flow-pages.css',import.meta.url),'utf8');assert.match(flow,/> :not\(#studio-workspace\):not\(#catalog-studio\)/);assert.match(studio,/MatchlatchStudioFlow\?\.open\('home'\)/);assert.ok(!studio.includes("?'Ready.'"));assert.match(studio,/if\(ticket!==generation\)return/);
+ const flow=readFileSync(new URL('../flow-pages.css',import.meta.url),'utf8');assert.match(flow,/> :not\(#studio-workspace\):not\(#catalog-studio\)/);assert.match(studio,/MatchlatchStudioFlow\?\.open\('home'\)/);assert.ok(!studio.includes("?'Ready.'"));assert.match(studio,/if\((ticket!==generation|!isCurrentRun\(\))\)return/);
 });
 test('Preview provider diagnostics expose only fixed categories, never request or credential values',async()=>{
  const {GET:shop}=await import('../api/shop.mjs');const env={...process.env},f=globalThis.fetch,warn=console.warn,error=console.error;const logs=[];

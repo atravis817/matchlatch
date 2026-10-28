@@ -259,6 +259,34 @@
   if(managed){const ref=item.shopRef||item;result.shopRef=Object.fromEntries(['provider','merchantId','productId','variantId','slot'].filter(k=>typeof ref[k]==='string').map(k=>[k,ref[k]]));result.sourceState={status:'unavailable',rights:'unresolved',redacted:true};}
   return result;
  }
- const api={recordOwnedItem,reference,sourceKey,sameSource,optionKey,canSave,sanitizeState,sourceTransition,quantity,cents,safeUrl,destination,identity,groupCart,fingerprint,fresh,matchVerified};
+ function evaluatePartialFulfillment(cart,{allowPartial=false}={}){
+  const grouped=groupCart(cart);
+  const readyItems=grouped.groups.flatMap(g=>g.items);
+  const hasUnresolved=grouped.unresolved.length>0;
+  const hasReady=grouped.groups.length>0;
+  return {
+   hasReady,
+   hasUnresolved,
+   canProceedFull:hasReady&&!hasUnresolved,
+   canProceedPartial:hasReady&&hasUnresolved,
+   proceedAllowed:hasReady&&(!hasUnresolved||allowPartial===true),
+   readyGroups:grouped.groups,
+   readyItems,
+   retainedForReplacement:grouped.unresolved,
+   subtotalCents:grouped.subtotalCents,
+   paymentLane:'shopify_checkout_url_or_kit'
+  };
+ }
+ function buildReplacementSearchCriteria(item={}){
+  const rawTitle=item.description&&item.description!=='Unavailable merchant reference'?item.description:(item.userIntent?.color?item.userIntent.color+' ':'')+(item.slot||item.type||'shirt');
+  return {
+   slot:item.slot||item.shopRef?.slot||'shirt',
+   query:String(rawTitle||'shirt').slice(0,140),
+   max:Number.isFinite(Number(item.target))&&Number(item.target)>=1?Number(item.target):200,
+   size:String(item.size||item.userIntent?.size||'').slice(0,40),
+   color:String(item.color||item.userIntent?.color||'').slice(0,40)
+  };
+ }
+ const api={recordOwnedItem,reference,sourceKey,sameSource,optionKey,canSave,sanitizeState,sourceTransition,quantity,cents,safeUrl,destination,identity,groupCart,fingerprint,fresh,matchVerified,evaluatePartialFulfillment,buildReplacementSearchCriteria};
  if(typeof module==='object'&&module.exports)module.exports=api;else root.MatchlatchCheckoutModel=Object.freeze(api);
 })(typeof window==='object'?window:globalThis);

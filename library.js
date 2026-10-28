@@ -13,6 +13,19 @@
   const empty = () => ({inspirations:[],looks:[],favorites:[],cart:[],purchases:[],collections:[]});
   // Keep legacy device data for explicit opt-in import, not active guest state.
   let dbState = empty();
+  let dbStateOwnerId = null;
+  let localStoreWarning = false;
+  let authSwitch = 0;
+  let lastObservedAuthId;
+  let lastAttemptedAuthId;
+  let lastAttemptedSwitch = 0;
+  let lastCommittedAuthId;
+  let lastCommittedSwitch = 0;
+  let pendingLogoutSwitch = null;
+  let signOutInFlightSwitch = null;
+  let inFlightAuthTransition = null;
+  let lastCommittedAuthReceipt = null;
+  const sameAuthSession=(ownerUid,ownerSwitch)=>(activeUser?.id||null)===ownerUid&&authSwitch===ownerSwitch&&lastAttemptedSwitch===ownerSwitch;
   let activePage="studio";
   let guestStudioLanding=false;
   let pendingProtectedAction=null;
@@ -36,8 +49,326 @@
   let supabase=null;
   let activeUser=null;
   let cloudAdapter=null;
+  const hasCommittedAuthFor=(targetId,targetSwitch)=>Boolean(
+    lastCommittedAuthReceipt&&
+    lastCommittedAuthReceipt.committed===true&&
+    lastCommittedAuthReceipt.authSwitch===targetSwitch&&
+    lastCommittedSwitch===targetSwitch&&
+    lastCommittedAuthId===targetId&&
+    (lastCommittedAuthReceipt.user?.id||null)===targetId&&
+    (activeUser?.id||null)===targetId&&
+    (!cloudAdapter||(cloudAdapter.getAccount?.()?.id||null)===targetId)
+  );
   const photoCache = new Map();
+  const accountOriginalsArchive = new Map();
+  const retainedLocalAccountState = new Map();
   const clone=x=>JSON.parse(JSON.stringify(x));
+  const localAccountKey=id=>"matchlatch-local-account-v1-"+id;
+  const recoveryRecordKey=id=>"recovery-cloud-v1-"+id;
+  const OPAQUE_LOOK_FIELDS=["styleNotes","historicalStyleNotes","derivedImage","derivedImages","generatedImage","productImage","merchantSnapshot"];
+  const OPAQUE_ATTACHMENT_FIELDS=["derivedImage","derivedImages","generatedImage","productImage","merchantSnapshot"];
+  const REVOCATION_REASONS=new Set(["delisted","permission_revoked","unresolved"]);
+  function normalizeArchive(raw){
+    const out={};
+    if(!raw||typeof raw!=="object"||Array.isArray(raw))return out;
+    for(const [lookId,entry] of Object.entries(raw)){
+      if(!lookId)continue;
+      if(typeof entry==="string"&&entry){
+        out[lookId]={currentNote:entry,notes:[entry],fields:{}};
+      }else if(entry&&typeof entry==="object"&&!Array.isArray(entry)){
+        const notes=[];
+        for(const x of Array.isArray(entry.notes)?entry.notes:[]){
+          if(typeof x==="string"&&x&&!notes.includes(x))notes.push(x);
+        }
+        if(typeof entry.currentNote==="string"&&entry.currentNote&&!notes.includes(entry.currentNote))notes.push(entry.currentNote);
+        const currentNote=typeof entry.currentNote==="string"&&entry.currentNote?entry.currentNote:(notes[notes.length-1]||"");
+        const fields={};
+        if(entry.fields&&typeof entry.fields==="object"&&!Array.isArray(entry.fields)){
+          for(const [k,arr] of Object.entries(entry.fields)){
+            if(Array.isArray(arr)){
+              const dedup=[];
+              for(const x of arr)if(typeof x==="string"&&x&&!dedup.includes(x))dedup.push(x);
+              fields[k]=dedup;
+            }
+          }
+        }
+        if(currentNote||notes.length||Object.keys(fields).length)out[lookId]={currentNote,notes,fields};
+      }
+    }
+    return out;
+  }
+  function canonicalJson(val){
+    if(val===null||typeof val!=="object")return JSON.stringify(val);
+    if(Array.isArray(val))return "["+val.map(canonicalJson).join(",")+"]";
+    const keys=Object.keys(val).sort();
+    return "{"+keys.filter(k=>val[k]!==undefined).map(k=>JSON.stringify(k)+":"+canonicalJson(val[k])).join(",")+"}";
+  }
+  function mergeArchiveEntry(archive,lookId,noteList,fieldMap){
+    if(!lookId)return;
+    const existing=archive[lookId]||{currentNote:"",notes:[],fields:{}};
+    for(const n of noteList){
+      if(typeof n==="string"&&n){
+        if(!existing.notes.includes(n)){
+          existing.notes.push(n);
+          existing.currentNote=n;
+        }else if(!existing.currentNote){
+          existing.currentNote=n;
+        }
+      }
+    }
+    for(const [f,vals] of Object.entries(fieldMap||{})){
+      if(!Array.isArray(vals)||!vals.length)continue;
+      if(!Array.isArray(existing.fields[f]))existing.fields[f]=[];
+      const target=existing.fields[f];
+      for(const serialized of vals){
+        if(typeof serialized==="string"&&serialized&&!target.includes(serialized))target.push(serialized);
+      }
+    }
+    if(existing.currentNote||existing.notes.length||Object.keys(existing.fields).length)archive[lookId]=existing;
+  }
+  function extractPureArchiveFromRoots(...roots){
+    const archive={};
+    for(const root of roots){
+      if(!root||typeof root!=="object")continue;
+      const nested=normalizeArchive(root.preservedHistoricalNotes||root.state?.preservedHistoricalNotes);
+      for(const [lookId,entry] of Object.entries(nested)){
+        mergeArchiveEntry(archive,lookId,entry.notes,entry.fields);
+      }
+      const looks=[
+        ...(Array.isArray(root.looks)?root.looks:[]),
+        ...(Array.isArray(root.state?.looks)?root.state.looks:[]),
+        ...(Array.isArray(root.pending)?root.pending.filter(c=>c?.kind==="looks"&&c.payload&&typeof c.payload==="object").map(c=>c.payload):[])
+      ];
+      for(const look of looks){
+        if(!look||typeof look!=="object"||typeof look.id!=="string"||!look.id)continue;
+        const notes=[];
+        if(typeof look.historicalStyleNotes==="string"&&look.historicalStyleNotes)notes.push(look.historicalStyleNotes);
+        if(typeof look.styleNotes==="string"&&look.styleNotes)notes.push(look.styleNotes);
+        const fields={};
+        for(const f of OPAQUE_ATTACHMENT_FIELDS){
+          if(look[f]!==undefined&&look[f]!==null&&look[f]!==""){
+            try{fields[f]=[canonicalJson(look[f])];}catch{}
+          }
+        }
+        mergeArchiveEntry(archive,look.id,notes,fields);
+      }
+    }
+    return archive;
+  }
+  function captureAccountOriginals(uid,...roots){
+    if(!uid)return {};
+    const archive=normalizeArchive(accountOriginalsArchive.get(uid));
+    for(const root of roots){
+      if(!root||typeof root!=="object")continue;
+      const nested=normalizeArchive(root.preservedHistoricalNotes);
+      for(const [lookId,entry] of Object.entries(nested)){
+        mergeArchiveEntry(archive,lookId,entry.notes,entry.fields);
+      }
+      for(const look of Array.isArray(root.looks)?root.looks:[]){
+        if(!look||typeof look!=="object"||typeof look.id!=="string"||!look.id)continue;
+        const notes=[];
+        if(typeof look.historicalStyleNotes==="string"&&look.historicalStyleNotes)notes.push(look.historicalStyleNotes);
+        if(typeof look.styleNotes==="string"&&look.styleNotes)notes.push(look.styleNotes);
+        const fields={};
+        for(const f of OPAQUE_ATTACHMENT_FIELDS){
+          if(look[f]!==undefined&&look[f]!==null&&look[f]!==""){
+            const s=canonicalJson(look[f]);
+            if(s)fields[f]=[s];
+          }
+        }
+        mergeArchiveEntry(archive,look.id,notes,fields);
+      }
+    }
+    accountOriginalsArchive.set(uid,archive);
+    return clone(archive);
+  }
+  function stripOpaqueLookFields(root){
+    if(!root||typeof root!=="object")return root;
+    for(const look of Array.isArray(root.looks)?root.looks:[]){
+      if(look&&typeof look==="object")for(const f of OPAQUE_LOOK_FIELDS)delete look[f];
+    }
+    return root;
+  }
+  function revocationReason(v){
+    for(const s of [v?.sourceState,v]){
+      if(REVOCATION_REASONS.has(s?.reason))return s.reason;
+      if(s?.revoked===true||s?.rightsState==="withdrawn"||s?.rights==="withdrawn"||s?.reason==="withdrawn")return "permission_revoked";
+    }
+    return null;
+  }
+  function productKey(model,v){
+    const r=model?.reference?.(v);
+    return r?JSON.stringify([r.provider,r.merchantId,r.productId]):null;
+  }
+  function setRevocation(map,k,reason){
+    if(!k||!reason)return;
+    const prev=map.get(k);
+    if(!prev||reason==="permission_revoked"||(reason==="delisted"&&prev==="unresolved"))map.set(k,reason);
+  }
+  function walkRecords(v,fn,recId=""){
+    if(!v||typeof v!=="object")return;
+    if(Array.isArray(v)){v.forEach((x,i)=>walkRecords(x,fn,typeof x?.id==="string"&&x.id?recId:recId+"#"+i));return;}
+    const ownId=typeof v.id==="string"&&v.id?v.id:"";
+    const nextRec=ownId?(recId?recId+":"+ownId:ownId):recId;
+    fn(v,nextRec);
+    for(const [k,x] of Object.entries(v))if(!["shopRef","sourceState"].includes(k))walkRecords(x,fn,nextRec?nextRec+"."+k:k);
+  }
+  function restoreLocalRetained(incoming){
+    const model=window.MatchlatchCheckoutModel;
+    if(!activeUser?.id||!model?.sourceKey)return {next:stripOpaqueLookFields(clone(incoming||empty())),prev:empty()};
+    const memPrev=dbStateOwnerId===activeUser.id?dbState:empty();
+    let diskSaved=null;
+    try{diskSaved=JSON.parse(localStorage.getItem(localAccountKey(activeUser.id))||"null");}catch{}
+    const memSaved=retainedLocalAccountState.get(activeUser.id)||null;
+    captureAccountOriginals(activeUser.id,diskSaved,memSaved,memPrev,incoming);
+    const byRec=new Map(),revokedKeys=new Map(),revokedProducts=new Map();
+    for(const root of [diskSaved,memSaved,memPrev,incoming])walkRecords(root,v=>{
+      const r=revocationReason(v);
+      if(!r)return;
+      setRevocation(revokedKeys,model.sourceKey(v),r);
+      setRevocation(revokedProducts,productKey(model,v),r);
+    });
+    const effectiveRevocation=v=>{
+      const direct=revocationReason(v);
+      if(direct)return direct;
+      const key=model.sourceKey(v),prod=productKey(model,v);
+      return (key&&revokedKeys.get(key))||(prod&&revokedProducts.get(prod))||null;
+    };
+    for(const root of [diskSaved,memSaved,memPrev]){
+      walkRecords(root,(v,recId)=>{
+        const key=model.sourceKey(v);
+        if(recId&&key&&!effectiveRevocation(v)&&v.sourceState?.rights==="retained"&&v.sourceState?.redacted===false)byRec.set(recId,{key,value:clone(v)});
+      });
+    }
+    const next=clone(incoming||empty()),prev=clone(memPrev||empty());
+    for(const saved of [diskSaved,memSaved]){
+      if(!saved||typeof saved!=="object")continue;
+      for(const kind of Object.keys(empty())){
+        if(!Array.isArray(prev[kind]))prev[kind]=[];
+        const knownPrev=new Set(prev[kind].map(x=>x?.id).filter(Boolean));
+        for(const item of Array.isArray(saved[kind])?saved[kind]:[]){
+          if(item?.id&&!knownPrev.has(item.id)&&!cloudAdapter?.isPendingDelete?.(kind,item.id)){
+            const copyItem=clone(item);
+            if(kind==="looks")stripOpaqueLookFields({looks:[copyItem]});
+            prev[kind].push(copyItem);knownPrev.add(item.id);
+          }
+        }
+        if(!cloudAdapter?.isReady?.()){
+          if(!Array.isArray(next[kind]))next[kind]=[];
+          const knownNext=new Set(next[kind].map(x=>x?.id).filter(Boolean));
+          for(const item of Array.isArray(saved[kind])?saved[kind]:[]){
+            if(item?.id&&!knownNext.has(item.id)&&!cloudAdapter?.isPendingDelete?.(kind,item.id)){
+              const copyItem=clone(item);
+              if(kind==="looks")stripOpaqueLookFields({looks:[copyItem]});
+              next[kind].push(copyItem);knownNext.add(item.id);
+            }
+          }
+        }
+      }
+    }
+    const userFields=["notes","userNotes","userPhoto","userPhotos","inspirationId","collectionId","quantity","wanted","owned","userIntent","userPurchase"];
+    for(const root of [next,prev]){
+      walkRecords(root,(v,recId)=>{
+        const rev=effectiveRevocation(v);
+        if(rev){
+          v.sourceState={...(v.sourceState&&typeof v.sourceState==="object"?v.sourceState:{}),status:"unavailable",rights:"unresolved",redacted:true,reason:rev};
+          return;
+        }
+        const key=model.sourceKey(v),cached=recId&&byRec.get(recId);
+        if(key&&cached&&cached.key===key&&v.sourceState?.redacted===true){
+          const kept=Object.fromEntries(userFields.filter(f=>v[f]!==undefined).map(f=>[f,v[f]]));
+          Object.assign(v,clone(cached.value),kept);
+        }
+      });
+      stripOpaqueLookFields(root);
+    }
+    return {next,prev};
+  }
+  function inspectLocalAccountSnapshot(uid){
+    if(!uid)return {ok:false,status:"failed",snapshot:null};
+    let raw;
+    try{
+      raw=localStorage.getItem(localAccountKey(uid));
+    }catch{
+      return {ok:false,status:"failed",snapshot:null};
+    }
+    if(raw===null)return {ok:true,status:"empty",snapshot:null};
+    if(typeof raw!=="string")return {ok:false,status:"failed",snapshot:null};
+    try{
+      const parsed=JSON.parse(raw);
+      if(parsed===null)return {ok:true,status:"empty",snapshot:null};
+      if(parsed&&typeof parsed==="object"&&!Array.isArray(parsed))return {ok:true,status:"ok",snapshot:parsed};
+      return {ok:false,status:"failed",snapshot:null};
+    }catch{
+      return {ok:false,status:"failed",snapshot:null};
+    }
+  }
+  function writeLocalAccountState(uid,state){
+    if(!uid)return false;
+    const diskCheck=inspectLocalAccountSnapshot(uid);
+    const memPrior=retainedLocalAccountState.get(uid)||null;
+    if(!diskCheck.ok){
+      const preservedNotes=captureAccountOriginals(uid,memPrior,state);
+      const stored=stripOpaqueLookFields(clone(state));
+      stored.preservedHistoricalNotes=preservedNotes;
+      retainedLocalAccountState.set(uid,clone(stored));
+      localStoreWarning=true;
+      feedback("Existing device account storage could not be read safely and was preserved without overwriting.");
+      return false;
+    }
+    const prior=diskCheck.snapshot;
+    const preservedNotes=captureAccountOriginals(uid,prior,memPrior,state);
+    const stored=stripOpaqueLookFields(clone(state));
+    stored.preservedHistoricalNotes=preservedNotes;
+    retainedLocalAccountState.set(uid,clone(stored));
+    try{
+      localStorage.setItem(localAccountKey(uid),JSON.stringify(stored));
+      localStoreWarning=false;
+      return true;
+    }catch{
+      localStoreWarning=true;
+      feedback("Browser storage is full or unavailable. Unverified merchant details may not stay saved after reload.");
+      return false;
+    }
+  }
+  function readLocalAccountSnapshot(uid){
+    const res=inspectLocalAccountSnapshot(uid);
+    return res.ok?res.snapshot:null;
+  }
+  function archiveOnlyAccountOriginals(uid,root){
+    if(!uid||!root)return true;
+    const diskCheck=inspectLocalAccountSnapshot(uid);
+    const diskPrior=diskCheck.ok?diskCheck.snapshot:null;
+    const memPrior=retainedLocalAccountState.get(uid)||null;
+    const activePrior=dbStateOwnerId===uid?dbState:null;
+    const preservedNotes=captureAccountOriginals(uid,diskPrior,memPrior,activePrior,root);
+    const hasNotes=Object.keys(preservedNotes).length>0;
+    if(memPrior&&typeof memPrior==="object"){
+      const nextMem=clone(memPrior);
+      nextMem.preservedHistoricalNotes=preservedNotes;
+      retainedLocalAccountState.set(uid,nextMem);
+    }
+    if(!diskCheck.ok){
+      localStoreWarning=true;
+      return !hasNotes;
+    }
+    const baseDisk=(diskPrior&&typeof diskPrior==="object"&&!Array.isArray(diskPrior))
+      ? clone(diskPrior)
+      : (hasNotes?empty():null);
+    if(baseDisk){
+      baseDisk.preservedHistoricalNotes=preservedNotes;
+      if(!memPrior)retainedLocalAccountState.set(uid,clone(baseDisk));
+      try{
+        localStorage.setItem(localAccountKey(uid),JSON.stringify(baseDisk));
+        localStoreWarning=false;
+        return true;
+      }catch{
+        localStoreWarning=true;
+        return false;
+      }
+    }
+    return true;
+  }
   const guestState=()=>{
     const state=empty();
     try {
@@ -49,7 +380,10 @@
   };
   const setState=state=>{
     const previousLook=currentLookId,previousCart=JSON.stringify(dbState.cart);
-    dbState=window.MatchlatchCheckoutModel.sanitizeState(state||empty(),dbState,{allowRetained:true});
+    const {next,prev}=restoreLocalRetained(state);
+    dbState=stripOpaqueLookFields(window.MatchlatchCheckoutModel.sanitizeState(next,prev,{allowRetained:true}));
+    dbStateOwnerId=activeUser?.id||null;
+    if(activeUser?.id)writeLocalAccountState(activeUser.id,dbState);
     currentLookId=dbState.looks.some(x=>x.id===previousLook)?previousLook:null;
     if(selectedLookDetail&&!dbState.looks.some(x=>x.id===selectedLookDetail))selectedLookDetail=null;
     if(selectedCollectionId&&selectedCollectionId!=="__unfiled__"&&!dbState.collections.some(x=>x.id===selectedCollectionId))selectedCollectionId=null;
@@ -63,7 +397,10 @@
   };
   const setGuest=()=>{
     activeUser=null;
+    dbStateOwnerId=null;
+    localStoreWarning=false;
     setState(empty()); // Never restore legacy personal library into a signed-out session.
+    window.MatchlatchStyleProfileV12?.store?.setOwner?.(null);
     window.MatchlatchStyleProfile?.apply?.({}); // Neutral defaults after sign-out, not legacy guest preferences.
     if(activePage==="account")renderAccount();
   };
@@ -76,20 +413,36 @@
       toast.setAttribute("role","status");toast.setAttribute("aria-live","polite");
       document.body.append(toast);
     }
-    clearTimeout(toastTimer);toast.replaceChildren();toast.append(node("span",null,message));
+    const text=localStoreWarning&&activeUser?.id&&!String(message).includes("Browser storage is full or unavailable")
+      ? String(message)+" (Browser storage is unavailable; device-only details may not persist after reload.)"
+      : message;
+    const actionOwnerId=activeUser?.id||null,actionSwitch=authSwitch;
+    clearTimeout(toastTimer);toast.replaceChildren();toast.append(node("span",null,text));
     if(actionText && typeof action==="function")toast.append(btn(actionText,()=>{
-      clearTimeout(toastTimer);toast.hidden=true;action();
+      clearTimeout(toastTimer);toast.hidden=true;
+      if(!sameAuthSession(actionOwnerId,actionSwitch))return;
+      action();
     },"feedback-action"));
     toast.hidden=false;
     toastTimer=setTimeout(()=>toast.hidden=true,4500);
   }
   function persist() {
     try {
-      if(activeUser&&cloudAdapter){dbState=window.MatchlatchCheckoutModel.sanitizeState(dbState,undefined,{allowRetained:true});cloudAdapter.queueState(dbState);}
+      if(activeUser?.id&&cloudAdapter&&(cloudAdapter.getAccount?.()?.id||null)===activeUser.id&&sameAuthSession(activeUser.id,authSwitch)){
+        captureAccountOriginals(activeUser.id,dbState);
+        const {next,prev}=dbStateOwnerId===activeUser.id
+          ? {next:stripOpaqueLookFields(clone(dbState)),prev:stripOpaqueLookFields(clone(dbState))}
+          : restoreLocalRetained(dbState);
+        dbState=stripOpaqueLookFields(window.MatchlatchCheckoutModel.sanitizeState(next,prev,{allowRetained:true}));
+        dbStateOwnerId=activeUser.id;
+        const localSaved=writeLocalAccountState(activeUser.id,dbState);
+        const cloudSaved=cloudAdapter.queueState(dbState);
+        if(cloudSaved===false)localStoreWarning=true;
+        refreshCounts();
+        window.dispatchEvent(new Event("matchlatch:library"));
+        return localSaved&&cloudSaved!==false&&!localStoreWarning;
+      }
       else {requireAccount();return false;}
-      refreshCounts();
-      window.dispatchEvent(new Event("matchlatch:library"));
-      return true;
     } catch (error) {
       console.warn("MATCHLATCH could not save local library",error);
       feedback("Storage is unavailable. Your changes may not be saved.");
@@ -116,74 +469,557 @@
       ? cloudAdapter.accountPhotoKey(activeUser.id,id)
       : "guest-"+id;
   }
-  async function writePhoto(key,data) {
+  async function writePhoto(key,data,ownerUid=activeUser?.id||null,ownerSwitch=authSwitch) {
     if(!key||!data)return false;
-    photoCache.set(key,data);
+    if(sameAuthSession(ownerUid,ownerSwitch))photoCache.set(key,data);
+    const db=await databasePromise;
+    if(!db||!sameAuthSession(ownerUid,ownerSwitch))return false;
+    return new Promise(resolve=>{
+      let settled=false;
+      const settle=v=>{if(settled)return;settled=true;resolve(v);};
+      try{
+        const tx=db.transaction("photos","readwrite");
+        let putSucceeded=false;
+        tx.oncomplete=()=>settle(putSucceeded);
+        tx.onerror=()=>settle(false);
+        tx.onabort=()=>settle(false);
+        const putReq=tx.objectStore("photos").put(data,key);
+        putReq.onsuccess=()=>{putSucceeded=true;};
+        putReq.onerror=()=>settle(false);
+      }catch{settle(false);}
+    });
+  }
+  async function readPhoto(key,ownerUid=activeUser?.id||null,ownerSwitch=authSwitch) {
+    if(!key)return null;
+    if(sameAuthSession(ownerUid,ownerSwitch)&&photoCache.has(key))return photoCache.get(key);
+    const db=await databasePromise;
+    if(!db||!sameAuthSession(ownerUid,ownerSwitch))return null;
+    return new Promise(resolve=>{
+      let settled=false;
+      const settle=v=>{if(settled)return;settled=true;resolve(v);};
+      try{
+        const tx=db.transaction("photos","readonly");
+        tx.onerror=()=>settle(null);
+        tx.onabort=()=>settle(null);
+        const req=tx.objectStore("photos").get(key);
+        req.onsuccess=()=>{
+          try{
+            const result=typeof req.result==="string"?req.result:null;
+            if(result&&sameAuthSession(ownerUid,ownerSwitch))photoCache.set(key,result);
+            settle(sameAuthSession(ownerUid,ownerSwitch)?result:null);
+          }catch{settle(null);}
+        };
+        req.onerror=()=>settle(null);
+      }catch{settle(null);}
+    });
+  }
+  const isPlainObject=v=>Boolean(v&&typeof v==="object"&&!Array.isArray(v));
+  const PROFILE_STATES=new Set(["omitted","remote_present","remote_empty","pending_edit","pending_clear","acked_edit","acked_clear"]);
+  function isValidRecoverySnapshot(snap){
+    if(!isPlainObject(snap))return false;
+    const kinds=Object.keys(empty());
+    if(!isPlainObject(snap.state))return false;
+    for(const k of kinds){
+      if(snap.state[k]!==undefined){
+        if(!Array.isArray(snap.state[k]))return false;
+        for(const item of snap.state[k]){
+          if(!isPlainObject(item)||typeof item.id!=="string"||!item.id)return false;
+        }
+      }
+    }
+    if(snap.state.preservedHistoricalNotes!==undefined&&!isPlainObject(snap.state.preservedHistoricalNotes))return false;
+    if(snap.pending!==undefined){
+      if(!Array.isArray(snap.pending))return false;
+      for(const x of snap.pending){
+        if(!isPlainObject(x)||typeof x.kind!=="string"||!x.kind||typeof x.record_id!=="string"||!x.record_id)return false;
+        if(x.is_deleted!==true&&!isPlainObject(x.payload))return false;
+      }
+    }
+    if(snap.photos!==undefined){
+      if(!Array.isArray(snap.photos))return false;
+      for(const p of snap.photos)if(typeof p!=="string"||!p)return false;
+    }
+    if(Object.prototype.hasOwnProperty.call(snap,"profile")&&snap.profile!==undefined&&snap.profile!==null&&!isPlainObject(snap.profile)){
+      return false;
+    }
+    if(snap.profileState!==undefined&&!PROFILE_STATES.has(snap.profileState))return false;
+    if(snap.profileRevision!==undefined&&(!Number.isInteger(snap.profileRevision)||snap.profileRevision<0))return false;
+    if(snap.profileUpdatedAt!==undefined&&(!Number.isInteger(snap.profileUpdatedAt)||snap.profileUpdatedAt<0))return false;
+    if(snap.ackedProfileRevision!==undefined&&(!Number.isInteger(snap.ackedProfileRevision)||snap.ackedProfileRevision<0))return false;
+    return true;
+  }
+  function collectSnapshotArchiveRoot(snap){
+    if(!isPlainObject(snap))return null;
+    const looks=[];
+    let preserved=null;
+    if(isPlainObject(snap.state)){
+      if(Array.isArray(snap.state.looks)){
+        for(const look of snap.state.looks)if(isPlainObject(look)&&typeof look.id==="string"&&look.id)looks.push(look);
+      }
+      if(isPlainObject(snap.state.preservedHistoricalNotes))preserved=snap.state.preservedHistoricalNotes;
+    }
+    if(Array.isArray(snap.pending)){
+      for(const change of snap.pending){
+        if(change?.kind==="looks"&&isPlainObject(change.payload)&&typeof change.payload.id==="string"&&change.payload.id){
+          looks.push(change.payload);
+        }
+      }
+    }
+    if(!looks.length&&!preserved)return null;
+    return {looks,...(preserved?{preservedHistoricalNotes:preserved}:{})};
+  }
+  const hasSnapshotPendingProfile=snap=>Array.isArray(snap?.pending)&&snap.pending.some(x=>x?.kind==="profile"&&x?.record_id==="preferences");
+  const isSnapshotProfileEdited=snap=>Boolean(snap&&typeof snap==="object"&&(
+    snap.profileEdited===true||
+    hasSnapshotPendingProfile(snap)||
+    ["pending_edit","pending_clear","acked_edit","acked_clear"].includes(snap.profileState)
+  ));
+  const hasSnapshotProfileField=snap=>Boolean(snap&&typeof snap==="object"&&(
+    snap.profilePresent===true||
+    isSnapshotProfileEdited(snap)||
+    ["remote_present","remote_empty"].includes(snap.profileState)||
+    (snap.profilePresent!==false&&Object.prototype.hasOwnProperty.call(snap,"profile")&&snap.profile!==undefined&&(snap.profile!==null||snap.profileEdited===true))
+  ));
+  function describeSnapshotProfile(snap){
+    if(!isPlainObject(snap))return {state:"omitted",present:false,edited:false,pending:false,value:undefined,revision:0,pendingEntry:null,conflict:false};
+    const pendingEntry=Array.isArray(snap.pending)
+      ? (snap.pending.find(x=>x?.kind==="profile"&&x?.record_id==="preferences")||null)
+      : null;
+    const rawRev=Number.isInteger(snap.profileRevision)&&snap.profileRevision>0
+      ? snap.profileRevision
+      : (Number.isInteger(snap.profileUpdatedAt)&&snap.profileUpdatedAt>0
+        ? snap.profileUpdatedAt
+        : (Number.isInteger(pendingEntry?.profileRevision)&&pendingEntry.profileRevision>0?pendingEntry.profileRevision:0));
+    let state=PROFILE_STATES.has(snap.profileState)?snap.profileState:null;
+    if(!state){
+      if(pendingEntry){
+        state=pendingEntry.is_deleted===true?"pending_clear":"pending_edit";
+      }else if(snap.profileEdited===true){
+        const hasVal=isPlainObject(snap.profile);
+        state=hasVal?"acked_edit":"acked_clear";
+      }else if(snap.profilePresent===true||(snap.profilePresent!==false&&isPlainObject(snap.profile))){
+        state=isPlainObject(snap.profile)?"remote_present":"remote_empty";
+      }else{
+        state="omitted";
+      }
+    }
+    let value=undefined;
+    if(state==="pending_clear"||state==="acked_clear"||state==="remote_empty"){
+      value=null;
+    }else if(state==="pending_edit"){
+      value=isPlainObject(snap.profile)?clone(snap.profile):(isPlainObject(pendingEntry?.payload)?clone(pendingEntry.payload):null);
+      if(value===null)state="pending_clear";
+    }else if(state==="acked_edit"||state==="remote_present"){
+      value=isPlainObject(snap.profile)?clone(snap.profile):(isPlainObject(pendingEntry?.payload)?clone(pendingEntry.payload):null);
+      if(value===null)state=state==="acked_edit"?"acked_clear":"remote_empty";
+    }
+    const edited=["pending_edit","pending_clear","acked_edit","acked_clear"].includes(state);
+    const present=state!=="omitted";
+    const pending=state==="pending_edit"||state==="pending_clear";
+    const normalizedPending=pending
+      ? (pendingEntry?clone(pendingEntry):{
+          kind:"profile",
+          record_id:"preferences",
+          payload:state==="pending_clear"?{}:clone(value),
+          is_deleted:state==="pending_clear",
+          ...(rawRev>0?{profileRevision:rawRev}:{})
+        })
+      : null;
+    return {
+      state,
+      present,
+      edited,
+      pending,
+      value,
+      revision:edited?rawRev:0,
+      pendingEntry:normalizedPending,
+      conflict:snap.profileConflict===true
+    };
+  }
+  function selectWinningProfile(baseDesc,newerDesc){
+    const a=baseDesc||{state:"omitted",present:false,edited:false,pending:false,value:undefined,revision:0,pendingEntry:null,conflict:false};
+    const b=newerDesc||{state:"omitted",present:false,edited:false,pending:false,value:undefined,revision:0,pendingEntry:null,conflict:false};
+    const priorConflict=Boolean(a.conflict||b.conflict);
+    if(!a.present&&!b.present)return {...b,conflict:priorConflict};
+    if(a.present&&!b.present)return {...a,conflict:priorConflict};
+    if(!a.present&&b.present)return {...b,conflict:priorConflict};
+    if(a.edited&&!b.edited)return {...a,conflict:priorConflict};
+    if(!a.edited&&b.edited)return {...b,conflict:priorConflict};
+    if(!a.edited&&!b.edited){
+      if(b.state==="remote_present")return {...b,conflict:priorConflict};
+      if(a.state==="remote_present")return {...a,conflict:priorConflict};
+      return {...b,conflict:priorConflict};
+    }
+    const sameClear=(a.value===null)&&(b.value===null);
+    const sameValue=sameClear||(isPlainObject(a.value)&&isPlainObject(b.value)&&canonicalJson(a.value)===canonicalJson(b.value));
+    if(a.revision>0&&b.revision>0){
+      if(b.revision>a.revision)return {...b,conflict:priorConflict};
+      if(a.revision>b.revision)return {...a,conflict:priorConflict};
+      if(sameValue){
+        if(!b.pending&&a.pending)return {...b,conflict:priorConflict};
+        if(!a.pending&&b.pending)return {...a,conflict:priorConflict};
+        return {...b,conflict:priorConflict};
+      }
+      return {...b,conflict:true};
+    }
+    if(b.revision>0&&a.revision===0)return {...b,conflict:priorConflict};
+    if(a.revision>0&&b.revision===0)return {...a,conflict:priorConflict};
+    if(a.edited&&b.edited&&!sameValue)return {...b,conflict:true};
+    return {...b,conflict:priorConflict};
+  }
+  // Recovery conflict evidence is local metadata, excluded from KINDS uploads.
+  function validCustodyConflictKey(value){
+    if(value==='*')return true;
+    if(typeof value!=='string')return false;
+    const separator=value.indexOf(':');
+    return separator>0&&Object.keys(empty()).includes(value.slice(0,separator))&&value.slice(separator+1).trim().length>0;
+  }
+  function mergeCustodyConflicts(...lists){
+    const unique=new Map();
+    for(const list of lists)for(const item of Array.isArray(list)?list:(list==null?[]:[list])){
+      const evidence=item&&validCustodyConflictKey(item.key)?item:{key:'*',reason:'UNRECOGNIZED_CONFLICT_SHAPE',original:item??null};
+      unique.set(canonicalJson(evidence),clone(evidence));
+    }
+    return [...unique.values()];
+  }
+  function discoverBeforePrune(snapshots,prior){
+    const observed=new Map();let conflicts=mergeCustodyConflicts(prior);
+    for(const snap of snapshots)for(const kind of Object.keys(empty())){
+      for(const item of Array.isArray(snap?.state?.[kind])?snap.state[kind]:[]){
+        if(!item?.id)continue;
+        const entry=kind+':'+item.id;
+        const rev=Math.max(Number(item._recordRevision)||0,Number(snap?.recordRevisions?.[entry])||0);
+        for(const previous of observed.get(entry)||[]){
+          if(previous.revision===rev&&canonicalJson(previous.value)!==canonicalJson(item))
+            conflicts=mergeCustodyConflicts(conflicts,[{key:entry,local:clone(previous.value),remote:clone(item),reason:'pre_prune_equal_or_unversioned_state'}]);
+        }
+        const values=observed.get(entry)||[];values.push({revision:rev,value:clone(item)});observed.set(entry,values);
+      }
+    }
+    return conflicts;
+  }
+  function retainConflictOperations(targetState,snapshots,pendingMap){
+    const groups=new Map();
+    for(const snap of snapshots)for(const operation of Array.isArray(snap?.pending)?snap.pending:[]){
+      if(!Object.keys(empty()).includes(operation?.kind)||!operation.record_id)continue;
+      const entry=operation.kind+':'+operation.record_id;
+      const operations=groups.get(entry)||new Map();operations.set(canonicalJson(operation),clone(operation));groups.set(entry,operations);
+    }
+    let conflicts=mergeCustodyConflicts(targetState.recordConflicts);
+    for(const [entry,operations] of groups){
+      const values=[...operations.values()];const semantic=new Set(values.map(operation=>{
+        const value=clone(operation);delete value.conflict;delete value.conflictHeld;return canonicalJson(value);
+      }));
+      if(semantic.size>1)conflicts=mergeCustodyConflicts(conflicts,[{key:entry,operations:values,reason:'distinct_pending_operations'}]);
+      if(values.some(x=>x.conflict||x.conflictHeld))conflicts=mergeCustodyConflicts(conflicts,[{key:entry,reason:'pending_conflict_flag'}]);
+    }
+    const keys=new Set(conflicts.map(x=>x.key));
+    for(const [entry,operations] of groups)if(keys.has('*')||keys.has(entry)){
+      for(const operation of operations.values())conflicts=mergeCustodyConflicts(conflicts,[{key:entry,operation:clone(operation),reason:'pending_operation_custody'}]);
+      const held=pendingMap.get(entry);
+      if(held)pendingMap.set(entry,{...held,conflict:true,conflictHeld:true});
+    }
+    targetState.recordConflicts=conflicts;
+    return keys;
+  }
+  function reconcileRecoverySnapshotsForStore(_uid,existingSnap,incomingSnap){
+    if(!isValidRecoverySnapshot(incomingSnap))return isValidRecoverySnapshot(existingSnap)?existingSnap:null;
+    const durableArchive=extractPureArchiveFromRoots(existingSnap,incomingSnap);
+    const hasDurableArchive=Object.keys(durableArchive).length>0;
+    if(!isValidRecoverySnapshot(existingSnap)){
+      const first=clone(incomingSnap);
+      if(first.state){
+        if(Object.prototype.hasOwnProperty.call(first.state,'recordConflicts'))first.state.recordConflicts=mergeCustodyConflicts(first.state.recordConflicts);
+        stripOpaqueLookFields(first.state);
+        if(hasDurableArchive)first.state.preservedHistoricalNotes=clone(durableArchive);
+      }
+      return first;
+    }
+    const kinds=Object.keys(empty());
+    const mergedState=empty();
+    mergedState.recordConflicts=discoverBeforePrune([existingSnap,incomingSnap],mergeCustodyConflicts(existingSnap.state?.recordConflicts,incomingSnap.state?.recordConflicts));
+    const pendingMap=new Map();
+    for(const src of [existingSnap.pending,incomingSnap.pending]){
+      for(const x of Array.isArray(src)?src:[]){
+        if(x?.kind&&x.record_id){
+          const k=x.kind+":"+x.record_id;
+          const prev=pendingMap.get(k);
+          const prevRev=Number.isInteger(prev?.recordRevision)&&prev.recordRevision>0?prev.recordRevision:0;
+          const nextRev=Number.isInteger(x.recordRevision)&&x.recordRevision>0?x.recordRevision:0;
+          if(prev&&nextRev===prevRev&&JSON.stringify(prev)!==JSON.stringify(x)){
+            mergedState.recordConflicts.push({key:k,local:clone(prev),remote:clone(x),reason:'equal_pending_revision'});
+            pendingMap.set(k,{...prev,conflict:true});
+          }else if(!prev||nextRev>prevRev)pendingMap.set(k,clone(x));
+        }
+      }
+    }
+    const mergeNumericMap=(mapA,mapB)=>{
+      const out={
+        ...(isPlainObject(mapA)?mapA:{}),
+        ...(isPlainObject(mapB)?mapB:{})
+      };
+      if(isPlainObject(mapA)&&isPlainObject(mapB)){
+        for(const [k,v] of Object.entries(mapA)){
+          const a=Number(v)||0,b=Number(mapB[k])||0;
+          out[k]=Math.max(a,b);
+        }
+      }
+      return out;
+    };
+    const ackedRevisions=mergeNumericMap(existingSnap.ackedRecordRevisions,incomingSnap.ackedRecordRevisions);
+    const ackedDeleted=mergeNumericMap(existingSnap.ackedDeletedRecords,incomingSnap.ackedDeletedRecords);
+    const recordRevs=mergeNumericMap(existingSnap.recordRevisions,incomingSnap.recordRevisions);
+    const mergedByKind=new Map();
+    for(const k of kinds){
+      const byId=new Map();
+      const itemRevOf=(item,snap)=>{
+        const entryKey=k+":"+item?.id;
+        return Math.max(Number(item?._recordRevision)||0,Number(snap?.recordRevisions?.[entryKey])||0);
+      };
+      const isTombstoned=(item,snap)=>{
+        const entryKey=k+":"+item?.id;
+        const delRev=Number(ackedDeleted[entryKey])||0;
+        if(delRev<=0)return false;
+        const itemRev=itemRevOf(item,snap);
+        return delRev>=Math.max(1,itemRev);
+      };
+      for(const item of Array.isArray(existingSnap.state?.[k])?existingSnap.state[k]:[]){
+        if(item?.id&&!pendingMap.get(k+":"+item.id)?.is_deleted&&!isTombstoned(item,existingSnap)){
+          byId.set(item.id,clone(item));
+        }
+      }
+      for(const item of Array.isArray(incomingSnap.state?.[k])?incomingSnap.state[k]:[]){
+        if(item?.id&&!pendingMap.get(k+":"+item.id)?.is_deleted&&!isTombstoned(item,incomingSnap)){
+          const prevItem=byId.get(item.id);
+          const prevRev=prevItem?itemRevOf(prevItem,existingSnap):0;
+          const nextRev=itemRevOf(item,incomingSnap);
+          if(prevItem&&nextRev===prevRev&&JSON.stringify(prevItem)!==JSON.stringify(item)){
+            mergedState.recordConflicts=mergedState.recordConflicts||[];
+            mergedState.recordConflicts.push({key:k+':'+item.id,local:clone(prevItem),remote:clone(item),reason:'equal_or_unversioned_record'});
+          }else if(!prevItem||nextRev>prevRev)byId.set(item.id,clone(item));
+        }
+      }
+      mergedByKind.set(k,byId);
+    }
+    // Preserve full operation custody before evaluating any record ACK watermark.
+    const conflictKeys=retainConflictOperations(mergedState,[existingSnap,incomingSnap],pendingMap);
+    for(const [entry,change] of [...pendingMap.entries()]){
+      if(entry==='profile:preferences'||conflictKeys.has('*')||conflictKeys.has(entry)||change.conflict||change.conflictHeld)continue;
+      const cRev=Number.isInteger(change?.recordRevision)&&change.recordRevision>0?change.recordRevision:0;
+      const aRev=Number(ackedRevisions[entry])||0;
+      if(cRev>0&&aRev>=cRev)pendingMap.delete(entry);
+    }
+    for(const k of kinds){
+      const byId=mergedByKind.get(k);
+      for(const change of pendingMap.values()){
+        if(change.kind===k){
+          if(change.is_deleted)byId.delete(change.record_id);
+          else if(change.payload?.id===change.record_id)byId.set(change.record_id,clone(change.payload));
+        }
+      }
+      mergedState[k]=[...byId.values()];
+    }
+    stripOpaqueLookFields(mergedState);
+    if(hasDurableArchive)mergedState.preservedHistoricalNotes=clone(durableArchive);
+    const mergedPhotos=[...new Set([...(Array.isArray(existingSnap.photos)?existingSnap.photos:[]),...(Array.isArray(incomingSnap.photos)?incomingSnap.photos:[])])];
+    const existingProf=describeSnapshotProfile(existingSnap);
+    const incomingProf=describeSnapshotProfile(incomingSnap);
+    const winningProf=selectWinningProfile(existingProf,incomingProf);
+    const ackedProfileRevision=Math.max(
+      Number(existingSnap.ackedProfileRevision||0),
+      Number(incomingSnap.ackedProfileRevision||0),
+      (!winningProf.pending&&winningProf.edited&&winningProf.revision>0)?winningProf.revision:0
+    );
+    if(winningProf.pending&&winningProf.pendingEntry){
+      const entryCopy=clone(winningProf.pendingEntry);
+      if(winningProf.conflict)entryCopy.conflict=true;
+      pendingMap.set("profile:preferences",entryCopy);
+    }else{
+      pendingMap.delete("profile:preferences");
+    }
+    const updatedAt=Math.max(Number(existingSnap.updatedAt||0),Number(incomingSnap.updatedAt||0));
+    const reconciled={
+      state:mergedState,
+      pending:[...pendingMap.values()],
+      photos:mergedPhotos,
+      profileState:winningProf.state,
+      profilePresent:winningProf.present,
+      profileEdited:winningProf.edited,
+      ...(winningProf.revision>0?{profileRevision:winningProf.revision,profileUpdatedAt:winningProf.revision}:{}),
+      ...(ackedProfileRevision>0?{ackedProfileRevision}:{}),
+      ...(winningProf.conflict?{profileConflict:true}:{}),
+      ...(Object.keys(ackedRevisions).length?{ackedRecordRevisions:ackedRevisions}:{}),
+      ...(Object.keys(ackedDeleted).length?{ackedDeletedRecords:ackedDeleted}:{}),
+      ...(Object.keys(recordRevs).length?{recordRevisions:recordRevs}:{}),
+      ...(updatedAt>0?{updatedAt}:{}),
+      hydrated:Boolean(existingSnap.hydrated||incomingSnap.hydrated),
+      cacheFailed:Boolean(incomingSnap.cacheFailed??existingSnap.cacheFailed)
+    };
+    if(winningProf.present)reconciled.profile=winningProf.value===null?null:clone(winningProf.value);
+    return reconciled;
+  }
+  async function saveAccountRecovery(uid,snapshot) {
+    if(typeof uid!=="string"||!uid||!isValidRecoverySnapshot(snapshot))return false;
     const db=await databasePromise;
     if(!db)return false;
     return new Promise(resolve=>{
+      let settled=false;
+      const settle=v=>{if(settled)return;settled=true;resolve(v);};
       try{
         const tx=db.transaction("photos","readwrite");
-        tx.objectStore("photos").put(data,key);
-        tx.oncomplete=()=>resolve(true);
-        tx.onerror=()=>resolve(false);
-      }catch{resolve(false);}
+        const store=tx.objectStore("photos");
+        const recKey=recoveryRecordKey(uid);
+        let putSucceeded=false;
+        let archiveRoot=null;
+        const failClosed=()=>{
+          try{tx.abort();}catch{}
+          settle(false);
+        };
+        tx.oncomplete=()=>{
+          if(putSucceeded&&archiveRoot){
+            try{archiveOnlyAccountOriginals(uid,archiveRoot);}catch{}
+          }
+          settle(putSucceeded);
+        };
+        tx.onerror=()=>settle(false);
+        tx.onabort=()=>settle(false);
+        const getReq=store.get(recKey);
+        getReq.onerror=()=>failClosed();
+        getReq.onsuccess=()=>{
+          try{
+            let existingSnap=null;
+            if(getReq.result!==undefined){
+              if(typeof getReq.result!=="string"){
+                failClosed();
+                return;
+              }
+              let parsed;
+              try{parsed=JSON.parse(getReq.result);}catch{
+                failClosed();
+                return;
+              }
+              if(!isValidRecoverySnapshot(parsed)){
+                failClosed();
+                return;
+              }
+              existingSnap=parsed;
+            }
+            const reconciled=reconcileRecoverySnapshotsForStore(uid,existingSnap,snapshot);
+            if(!isValidRecoverySnapshot(reconciled)){
+              failClosed();
+              return;
+            }
+            const requiredArchive=extractPureArchiveFromRoots(existingSnap,snapshot);
+            const requiredIds=Object.keys(requiredArchive);
+            if(requiredIds.length>0){
+              const storedArchive=normalizeArchive(reconciled.state?.preservedHistoricalNotes);
+              for(const lookId of requiredIds){
+                const reqEntry=requiredArchive[lookId];
+                const gotEntry=storedArchive[lookId];
+                if(!gotEntry||reqEntry.notes.some(n=>!gotEntry.notes.includes(n))){
+                  failClosed();
+                  return;
+                }
+                for(const f of OPAQUE_ATTACHMENT_FIELDS){
+                  const reqVals=Array.isArray(reqEntry.fields?.[f])?reqEntry.fields[f]:[];
+                  const gotVals=Array.isArray(gotEntry.fields?.[f])?gotEntry.fields[f]:[];
+                  if(reqVals.some(v=>!gotVals.includes(v))){
+                    failClosed();
+                    return;
+                  }
+                }
+              }
+            }
+            const serialized=JSON.stringify(reconciled);
+            archiveRoot={
+              looks:[],
+              preservedHistoricalNotes:requiredArchive
+            };
+            const putReq=store.put(serialized,recKey);
+            putReq.onsuccess=()=>{putSucceeded=true;};
+            putReq.onerror=()=>failClosed();
+          }catch{
+            failClosed();
+          }
+        };
+      }catch{
+        settle(false);
+      }
     });
   }
-  async function readPhoto(key) {
-    if(!key)return null;
-    if(photoCache.has(key))return photoCache.get(key);
+  async function loadAccountRecovery(uid) {
+    if(typeof uid!=="string"||!uid)return {ok:false,status:"failed",snapshot:null};
     const db=await databasePromise;
-    if(!db)return null;
+    if(!db)return {ok:false,status:"failed",snapshot:null};
     return new Promise(resolve=>{
+      let settled=false;
+      const settle=v=>{if(settled)return;settled=true;resolve(v);};
       try{
-        const req=db.transaction("photos","readonly").objectStore("photos").get(key);
+        const tx=db.transaction("photos","readonly");
+        tx.onerror=()=>settle({ok:false,status:"failed",snapshot:null});
+        tx.onabort=()=>settle({ok:false,status:"failed",snapshot:null});
+        const req=tx.objectStore("photos").get(recoveryRecordKey(uid));
+        req.onerror=()=>settle({ok:false,status:"failed",snapshot:null});
         req.onsuccess=()=>{
-          const result=typeof req.result==="string"?req.result:null;
-          if(result)photoCache.set(key,result);
-          resolve(result);
+          try{
+            if(req.result===undefined){
+              settle({ok:true,status:"empty",snapshot:null});
+              return;
+            }
+            if(typeof req.result!=="string"){
+              settle({ok:false,status:"failed",snapshot:null});
+              return;
+            }
+            let parsed;
+            try{parsed=JSON.parse(req.result);}catch{
+              settle({ok:false,status:"failed",snapshot:null});
+              return;
+            }
+            if(!isValidRecoverySnapshot(parsed)){
+              settle({ok:false,status:"failed",snapshot:null});
+              return;
+            }
+            settle({ok:true,status:"ok",snapshot:parsed});
+          }catch{
+            settle({ok:false,status:"failed",snapshot:null});
+          }
         };
-        req.onerror=()=>resolve(null);
-      }catch{resolve(null);}
+      }catch{
+        settle({ok:false,status:"failed",snapshot:null});
+      }
     });
   }
   async function loadGuestPhoto(id) {
-    return await readPhoto("guest-"+id) || await readPhoto(id);
+    return await readPhoto("guest-"+id,activeUser?.id||null,authSwitch) || await readPhoto(id,activeUser?.id||null,authSwitch);
   }
   async function savePhoto(id,data) {
     if(!id||!data)return;
-    const key=photoKey(id);
-    await writePhoto(key,data);
-    if(activeUser&&cloudAdapter)cloudAdapter.savePhoto(id);
+    const ownerUid=activeUser?.id||null,ownerSwitch=authSwitch;
+    const key=ownerUid&&cloudAdapter?cloudAdapter.accountPhotoKey(ownerUid,id):"guest-"+id;
+    const saved=await writePhoto(key,data,ownerUid,ownerSwitch);
+    if(saved&&ownerUid&&sameAuthSession(ownerUid,ownerSwitch)&&cloudAdapter){
+      const queued=cloudAdapter.savePhoto(id);
+      if(queued===false)localStoreWarning=true;
+    }
   }
   async function loadPhoto(id) {
     if(!id)return null;
-    if(!activeUser||!cloudAdapter)return loadGuestPhoto(id);
-    const local=await readPhoto(photoKey(id));
+    const ownerUid=activeUser?.id||null,ownerSwitch=authSwitch;
+    if(!ownerUid||!cloudAdapter)return loadGuestPhoto(id);
+    const key=cloudAdapter.accountPhotoKey(ownerUid,id);
+    const local=await readPhoto(key,ownerUid,ownerSwitch);
+    if(!sameAuthSession(ownerUid,ownerSwitch))return null;
     if(local)return local;
     const fromCloud=await cloudAdapter.fetchPhoto(id);
-    if(fromCloud){await writePhoto(photoKey(id),fromCloud);return fromCloud;}
+    if(!sameAuthSession(ownerUid,ownerSwitch))return null;
+    if(fromCloud){await writePhoto(key,fromCloud,ownerUid,ownerSwitch);return sameAuthSession(ownerUid,ownerSwitch)?fromCloud:null;}
     return null;
   }
   async function clearAccountPhotos(uid) {
     for(const key of photoCache.keys())if(key.startsWith("account-"+uid+"-"))photoCache.delete(key);
-    const db=await databasePromise;
-    if(!db)return;
-    try {
-      await new Promise(resolve=>{
-        const tx=db.transaction("photos","readwrite");
-        const store=tx.objectStore("photos");
-        const cursor=store.openKeyCursor();
-        cursor.onsuccess=()=>{
-          const item=cursor.result;
-          if(!item)return;
-          if(String(item.key).startsWith("account-"+uid+"-"))store.delete(item.key);
-          item.continue();
-        };
-        tx.oncomplete=()=>resolve();
-        tx.onerror=()=>resolve();
-      });
-    }catch{}
+    // Device-copy deletion of localStorage/IndexedDB is unconditionally blocked
+    // until complete category-specific account persistence and recovery exist.
+    return false;
   }
   async function clearGuestPhotos() {
     for(const id of guestState().inspirations.map(x=>x.id)) {
@@ -200,8 +1036,9 @@
     }catch{}
   }
   async function attachPhoto(element,id) {
+    const ownerUid=activeUser?.id||null,ownerSwitch=authSwitch;
     const data=await loadPhoto(id);
-    if(!data||!element.isConnected)return;
+    if(!data||!element.isConnected||!sameAuthSession(ownerUid,ownerSwitch))return;
     element.src=data;
     element.alt="Original inspiration photo";
   }
@@ -421,6 +1258,9 @@
     const lookId=uid();
     const label=esc(input.item.label || "Untitled inspiration").slice(0,150);
     dbState.inspirations.unshift({id:inspirationId,label,createdAt:now});
+    if(activeUser?.id&&input.styleNotes){
+      captureAccountOriginals(activeUser.id,{looks:[{id:lookId,styleNotes:esc(input.styleNotes).slice(0,450)}]});
+    }
     const look={
       id:lookId,inspirationId,createdAt:now,label,
       mode:input.mode==="ai"?"ai":"guided",saved:false,
@@ -429,7 +1269,6 @@
         color:esc(input.item.color).slice(0,60),
         details:esc(input.item.details).slice(0,360)
       },
-      styleNotes:esc(input.styleNotes).slice(0,450),
       budget:Number(profile.budget)||200,
       pieces:input.pieces.slice(0,3).map((piece,i)=>({
         type:esc(piece.type).slice(0,70),
@@ -453,6 +1292,7 @@
   }
   function toggleFavorite(lookId,index) {
     if(!requireAccount(()=>toggleFavorite(lookId,index)))return;
+    const ownerId=activeUser?.id||null,ownerSwitch=authSwitch;
     const existing=dbState.favorites.find(x=>x.lookId===lookId&&x.pieceIndex===index);
     if(existing)dbState.favorites=dbState.favorites.filter(x=>x.id!==existing.id);
     else {
@@ -464,6 +1304,7 @@
     if(activePage==="styles")renderStyles();
     if(activePage==="studio")decorateResult(currentLook());
     if(existing)feedback("Removed from favorites.","Undo",()=>{
+      if(!sameAuthSession(ownerId,ownerSwitch))return;
       if(!dbState.favorites.some(x=>x.id===existing.id))dbState.favorites.unshift(existing);
       persist();if(activePage==="styles")renderStyles();if(activePage==="studio")decorateResult(currentLook());
     });
@@ -488,13 +1329,17 @@
   function toggleSaveLook(lookId) {
     const look=lookFor(lookId);
     if(!look)return;
+    const ownerId=activeUser?.id||null,ownerSwitch=authSwitch;
     look.saved=!look.saved;
     persist();
     if(activePage==="studio")decorateResult(currentLook());
     if(activePage==="styles")renderStyles();
     if(look.saved)feedback("Outfit saved.","My Closet",()=>{selectedTab="outfits";showPage("styles");});
     else feedback("Outfit removed from saved looks.","Undo",()=>{
-      look.saved=true;persist();if(activePage==="studio")decorateResult(currentLook());if(activePage==="styles")renderStyles();
+      if(!sameAuthSession(ownerId,ownerSwitch))return;
+      const target=lookFor(lookId);
+      if(!target)return;
+      target.saved=true;persist();if(activePage==="studio")decorateResult(currentLook());if(activePage==="styles")renderStyles();
     });
   }
   function decorateResult(look) {
@@ -518,7 +1363,6 @@
       left.append(actions);
     });
   }
-
 
   function renderCollections(target){
     if(selectedCollectionId){
@@ -698,7 +1542,7 @@
             ? "Review your pieces before continuing to the retailer."
           : selectedTab==="wants"
             ? "Wants combines your favorite pieces and shopping shortlist."
-            : activeUser?"Private closet · Account sync requires a connection; check sync status before relying on another device.":"Sign in to save items. Previous device-only items stay on this device until you choose to move them.";
+            : activeUser?"Private closet · Syncs when connected. Under current retention rules, unverified merchant details and associated style notes may be removed on sync or reload.":"Sign in to save items. Previous device-only items stay on this device until you choose to move them.";
     if(selectedTab!=="overview")content.append(node("p","library-caption",caption));
     if(selectedLookDetail){renderLookDetails(content,selectedLookDetail);return;}
     if(selectedTab==="overview")renderClosetOverview(content);
@@ -729,7 +1573,7 @@
     $("found-title").textContent=look.item?.label||look.label;
     $("found-meta").textContent=[look.item?.color,look.item?.category].filter(Boolean).join(" · ");
     $("found-details").textContent=look.item?.details||"";
-    $("style-notes").textContent=look.styleNotes||"";
+    $("style-notes").textContent="";
     const photo=$("result-photo");
     const image=await loadPhoto(look.inspirationId);
     if(currentLookId!==lookId)return;
@@ -758,7 +1602,6 @@
     detail.append(top);
     const detailPhoto=(look.pieces||[]).map(p=>safeCatalogImageUrl(p?.productImage)).find(Boolean)||"";
     detail.append(imageFrame(look.inspirationId,"look-detail-photo",detailPhoto));
-    if(look.styleNotes)detail.append(node("p","library-meta",look.styleNotes));
     const list=node("div","look-detail-items");
     look.pieces.forEach((piece,index)=>{
       const item=node("div","look-detail-item");
@@ -990,10 +1833,12 @@
     return frame;
   }
   function removeCartItem(item){
+    const ownerId=activeUser?.id||null,ownerSwitch=authSwitch;
     dbState.cart=dbState.cart.filter(x=>x.id!==item.id);
     persist();
     if(activePage==="styles")renderStyles();else renderCart();
     feedback("Removed from cart.","Undo",()=>{
+      if(!sameAuthSession(ownerId,ownerSwitch))return;
       if(!dbState.cart.some(x=>x.id===item.id))dbState.cart.unshift(item);
       persist();if(activePage==="styles")renderStyles();else if(activePage==="cart")renderCart();
     });
@@ -1091,7 +1936,8 @@
     clear.textContent="Delete previous device-only library";
     status.textContent=activeUser
       ? (cloudAdapter?.getStatus?.()||"Your account is connected.")
-      : "Sign in or create an account to save your looks, favorites, cart and preferences.";
+      : (cloudAdapter?.getTransitionStorageState?.()&&cloudAdapter.getTransitionStorageState()!=="ok"&&cloudAdapter.getStatus?.())
+        || "Sign in or create an account to save your looks, favorites, cart and preferences.";
   }
 
   $("login-form").addEventListener("submit",async event=>{
@@ -1114,13 +1960,49 @@
     if(!supabase)return;
     if(cloudAdapter?.hasPending?.()&&!confirm("Some changes haven't synced yet. Signing out could lose them. Sign out anyway?"))return;
     const button=$("logout-button");button.disabled=true;
+    const priorUser=activeUser,priorObservedId=lastObservedAuthId,priorAttemptedId=lastAttemptedAuthId,priorAttemptedSwitch=lastAttemptedSwitch,priorCommittedId=lastCommittedAuthId,priorCommittedSwitch=lastCommittedSwitch,priorCommittedReceipt=lastCommittedAuthReceipt;
+    const logoutSwitch=++authSwitch;
+    pendingLogoutSwitch=logoutSwitch;
+    signOutInFlightSwitch=logoutSwitch;
+    lastObservedAuthId=null;
+    window.dispatchEvent(new CustomEvent("matchlatch:auth-transition",{detail:{user:null,authSwitch:logoutSwitch}}));
     try {
       const {error}=await supabase.auth.signOut();
+      if(signOutInFlightSwitch===logoutSwitch)signOutInFlightSwitch=null;
       if(error)throw error;
-      await applyAuth(null);
-      feedback("Signed out securely.");
-    }catch(error){feedback(error?.message||"Couldn't sign out. Try again.");}
-    finally{button.disabled=false;}
+      if(authSwitch!==logoutSwitch)return;
+      const receipt=await applyAuth(null,logoutSwitch);
+      if(!receipt?.committed||receipt.authSwitch!==logoutSwitch||authSwitch!==logoutSwitch||(activeUser?.id||null)!==null)return;
+      const transitionStorage=receipt.storageState||"ok";
+      feedback(transitionStorage==="failed"
+        ? "Signed out of this view, but browser storage could not durably save pending account changes. Keep this tab open and sign back in to finish syncing."
+        : transitionStorage==="fallback"
+          ? "Signed out of this session. Browser localStorage was full; pending account recovery metadata was preserved in fallback device storage."
+          : "Signed out of this session. Device copies of local-only or unverified items stay preserved on this browser until complete account recovery is verified.");
+    }catch(error){
+      if(signOutInFlightSwitch===logoutSwitch)signOutInFlightSwitch=null;
+      if(authSwitch!==logoutSwitch)return;
+      if(pendingLogoutSwitch===logoutSwitch)pendingLogoutSwitch=null;
+      activeUser=priorUser;
+      lastObservedAuthId=priorObservedId;
+      lastAttemptedAuthId=priorAttemptedId;
+      lastAttemptedSwitch=priorAttemptedSwitch===logoutSwitch-1?logoutSwitch:priorAttemptedSwitch;
+      lastCommittedAuthId=priorCommittedId;
+      lastCommittedSwitch=priorCommittedSwitch===logoutSwitch-1?logoutSwitch:priorCommittedSwitch;
+      if(priorCommittedReceipt&&priorCommittedReceipt.authSwitch===logoutSwitch-1){
+        lastCommittedAuthReceipt={...priorCommittedReceipt,authSwitch:logoutSwitch};
+      }
+      window.dispatchEvent(new CustomEvent("matchlatch:auth-transition",{detail:{user:priorUser,authSwitch:logoutSwitch}}));
+      feedback(error?.message||"Couldn't sign out. Try again.");
+    }
+    finally{
+      if(signOutInFlightSwitch===logoutSwitch)signOutInFlightSwitch=null;
+      if(pendingLogoutSwitch===logoutSwitch)pendingLogoutSwitch=null;
+      if(authSwitch===logoutSwitch){
+        button.disabled=false;
+        if(activePage==="account")renderAccount();
+      }
+    }
   });
   $("import-guest").addEventListener("click",async()=>{
     if(!cloudAdapter?.isReady())return;
@@ -1135,45 +2017,124 @@
     if(!Object.values(guest).some(x=>x.length)) {
       feedback("There's no guest library to delete.");return;
     }
-    if(!confirm("Delete guest styles and their saved photos from this device? Signed-in cloud data will not be changed."))return;
-    await clearGuestPhotos();
-    localStorage.removeItem(STORAGE_KEY);
-    if(!activeUser)setGuest();
-    if(activePage==="account")renderAccount();
-    feedback("Guest library deleted.");
+    feedback("Device-copy cleanup is blocked until complete account persistence and recovery are verified. Your original items remain preserved.");
   });
 
-  let authSwitch=0;
-  let lastAppliedAuthId;
-  async function applyAuth(user) {
+  async function applyAuth(user,transitionSwitch=null) {
     const nextId=user?.id||null;
+    if(transitionSwitch!==null){
+      if(transitionSwitch!==authSwitch){
+        return {committed:false,stale:true,user:null,authSwitch:transitionSwitch,storageState:"stale"};
+      }
+      if(inFlightAuthTransition&&inFlightAuthTransition.run===transitionSwitch&&inFlightAuthTransition.nextId===nextId){
+        return inFlightAuthTransition.promise;
+      }
+      if(hasCommittedAuthFor(nextId,transitionSwitch)){
+        return lastCommittedAuthReceipt;
+      }
+    }
+    lastObservedAuthId=nextId;
     // Supabase fires SIGNED_IN and TOKEN_REFRESHED for an existing session.
-    // Reinitializing on every event can discard queued offline changes.
-    if(lastAppliedAuthId===nextId)return;
-    lastAppliedAuthId=nextId;
+    // Reinitializing on every event can discard queued offline changes, but
+    // only short-circuit when an in-flight transition or a verified committed
+    // receipt already matches the active identity and authSwitch.
+    if(transitionSwitch===null){
+      if(inFlightAuthTransition&&inFlightAuthTransition.run===authSwitch&&inFlightAuthTransition.nextId===nextId){
+        return inFlightAuthTransition.promise;
+      }
+      if(hasCommittedAuthFor(nextId,authSwitch)){
+        return {...lastCommittedAuthReceipt,noop:true};
+      }
+    }
     const priorId=activeUser?.id||null;
-    const run=++authSwitch;
-    if(nextId!==priorId) {
-      window.MatchlatchResetStudio?.();
-      currentLookId=null;
-      selectedLookDetail=null;
+    const switched=transitionSwitch!==null||nextId!==priorId||!hasCommittedAuthFor(nextId,authSwitch);
+    const run=transitionSwitch!==null?transitionSwitch:(switched?++authSwitch:authSwitch);
+    if(run!==authSwitch){
+      return {committed:false,stale:true,user:null,authSwitch:run,storageState:"stale"};
     }
-    activeUser=nextId?user:null;
-    window.dispatchEvent(new CustomEvent("matchlatch:auth-transition",{detail:{user:activeUser}}));
-    if(!activeUser) {
-      if(cloudAdapter)await cloudAdapter.setUser(null);
-      else setGuest();
-    } else if(cloudAdapter) {
-      await cloudAdapter.setUser(activeUser);
+    const transitionPromise=(async()=>{
+      lastAttemptedAuthId=nextId;
+      lastAttemptedSwitch=run;
+      try{
+        if(switched) {
+          if(priorId)pendingProtectedAction=null;
+          clearTimeout(toastTimer);
+          const toast=document.getElementById("library-feedback");
+          if(toast){toast.replaceChildren();toast.hidden=true;}
+          dbState=empty();
+          dbStateOwnerId=null;
+          localStoreWarning=false;
+          photoCache.clear();
+          window.MatchlatchResetStudio?.();
+          currentLookId=null;
+          selectedLookDetail=null;
+        }
+        activeUser=nextId?user:null;
+        if(transitionSwitch===null||priorId!==nextId){
+          window.dispatchEvent(new CustomEvent("matchlatch:auth-transition",{detail:{user:activeUser,authSwitch:run}}));
+        }
+        let cloudReceipt=null;
+        if(!activeUser) {
+          if(cloudAdapter)cloudReceipt=await cloudAdapter.setUser(null);
+          else setGuest();
+        } else if(cloudAdapter) {
+          cloudReceipt=await cloudAdapter.setUser(activeUser);
+        }
+        if(run!==authSwitch||(cloudAdapter&&!cloudReceipt?.committed)){
+          if(run===authSwitch){
+            lastAttemptedAuthId=lastCommittedAuthId;
+            lastAttemptedSwitch=lastCommittedSwitch;
+          }
+          return {
+            committed:false,
+            stale:run!==authSwitch||Boolean(cloudReceipt?.stale),
+            failed:run===authSwitch&&!cloudReceipt?.stale,
+            user:null,
+            authSwitch:run,
+            storageState:cloudReceipt?.storageState||(run===authSwitch?"failed":"stale")
+          };
+        }
+        const receipt={
+          committed:true,
+          stale:false,
+          user:activeUser,
+          authSwitch:run,
+          storageState:cloudReceipt?.storageState||(cloudAdapter?.getTransitionStorageState?.()||"ok")
+        };
+        lastCommittedAuthId=nextId;
+        lastCommittedSwitch=run;
+        lastCommittedAuthReceipt=receipt;
+        if($("logout-button"))$("logout-button").disabled=false;
+        window.dispatchEvent(new CustomEvent("matchlatch:auth-user",{detail:{user:activeUser,authSwitch:run}}));
+        if(activeUser)resumeProtectedAction();
+        else {
+          if(!["store","studio"].includes(activePage))showPage("studio");
+          if(pendingProtectedAction)requireAccount(pendingProtectedAction);
+        }
+        if(run===authSwitch && activePage==="account")renderAccount();
+        return receipt;
+      }catch(error){
+        if(run===authSwitch){
+          lastAttemptedAuthId=lastCommittedAuthId;
+          lastAttemptedSwitch=lastCommittedSwitch;
+        }
+        return {
+          committed:false,
+          stale:run!==authSwitch,
+          failed:run===authSwitch,
+          user:null,
+          authSwitch:run,
+          storageState:run===authSwitch?(cloudAdapter?.getTransitionStorageState?.()||"failed"):"stale",
+          error:error?.message||"Auth transition failed."
+        };
+      }
+    })();
+    inFlightAuthTransition={run,nextId,promise:transitionPromise};
+    try{
+      return await transitionPromise;
+    }finally{
+      if(inFlightAuthTransition?.promise===transitionPromise)inFlightAuthTransition=null;
     }
-    if(run!==authSwitch)return;
-    window.dispatchEvent(new CustomEvent("matchlatch:auth-user",{detail:{user:activeUser}}));
-    if(activeUser)resumeProtectedAction();
-    else {
-      if(!["store","studio"].includes(activePage))showPage("studio");
-      if(pendingProtectedAction)requireAccount(pendingProtectedAction);
-    }
-    if(run===authSwitch && activePage==="account")renderAccount();
   }
   async function initAuth() {
     let sessionRevision=0;
@@ -1192,16 +2153,41 @@
       window.MatchlatchAuth={client:supabase,getUser:()=>supabase.auth.getUser(),passkeysEnabled:cfg.passkeysEnabled===true};
       window.dispatchEvent(new Event("matchlatch:auth-ready"));
       cloudAdapter=cloudModule.createCloudSync(supabase,{
-        setState, setGuest,getGuestState:guestState,
-        onStatus:()=>{if(activePage==="account")renderAccount();},
+        setState:value=>{
+          if(!sameAuthSession(cloudAdapter?.getAccount?.()?.id||null,authSwitch))return;
+          setState(value);
+        },
+        setGuest:()=>{
+          if(!sameAuthSession(null,authSwitch)||(cloudAdapter?.getAccount?.()?.id||null)!==null)return;
+          setGuest();
+        },
+        getGuestState:guestState,
+        onStatus:()=>{
+          if(!sameAuthSession(cloudAdapter?.getAccount?.()?.id||null,authSwitch))return;
+          if(activePage==="account")renderAccount();
+        },
         saveAccountPhoto:writePhoto,loadAccountPhoto:readPhoto,loadGuestPhoto,
+        saveAccountRecovery,loadAccountRecovery,
+        archiveImportedOriginals:(ownerId,root)=>{
+          archiveOnlyAccountOriginals(ownerId,root);
+        },
         clearAccountPhotos,
         getGuestProfile:()=>window.MatchlatchStyleProfile?.getGuest?.(),
-        applyProfile:value=>window.MatchlatchStyleProfile?.apply?.(value)
+        applyProfile:value=>{
+          const ownerId=cloudAdapter?.getAccount?.()?.id||null;
+          if(!sameAuthSession(ownerId,authSwitch))return;
+          window.MatchlatchStyleProfile?.apply?.(value);
+          return window.MatchlatchStyleProfileV12?.store?.getProfile?.(ownerId);
+        }
       });
       window.MatchlatchCloud={
-        isSignedIn:()=>Boolean(activeUser&&cloudAdapter),
-        updateProfile:value=>cloudAdapter?.queueProfile(value),
+        isSignedIn:()=>Boolean(activeUser?.id&&cloudAdapter&&(cloudAdapter.getAccount?.()?.id||null)===activeUser.id&&sameAuthSession(activeUser.id,authSwitch)),
+        getProfileSnapshot:()=>{if(!activeUser?.id||!sameAuthSession(activeUser.id,authSwitch))return null;return cloudAdapter?.getProfileSnapshot?.();},
+        updateProfile:(value,scope)=>{
+          if(!scope||scope.ownerId!==activeUser?.id||scope.authSwitch!==authSwitch||scope.expectedOwnerId!==activeUser?.id||scope.expectedAuthGeneration!==window.MatchlatchStyleProfileV12?.store?.getAuthGeneration?.())return false;
+          if(!activeUser?.id||!cloudAdapter||(cloudAdapter.getAccount?.()?.id||null)!==activeUser.id||!sameAuthSession(activeUser.id,authSwitch))return false;
+          return cloudAdapter.queueProfile(value);
+        },
         retry:()=>cloudAdapter?.retry()
       };
       // Subscribe before either initial lookup or hydration can wait. SDK callbacks
@@ -1210,11 +2196,26 @@
       supabase.auth.onAuthStateChange((_event,session)=>{
         const revision=++sessionRevision;
         // Fence old completion on receipt, before its hydration can settle.
-        // Keep cloud work deferred and same-account refresh hydration intact.
-        if((session?.user?.id||null)!==lastAppliedAuthId)++authSwitch;
+        // Keep cloud work deferred and same-account refresh hydration intact,
+        // while retrying if the active identity has neither an in-flight transition
+        // nor a verified committed receipt for the current authSwitch.
+        const nextObservedId=session?.user?.id||null;
+        const inFlightMatches=Boolean(inFlightAuthTransition&&inFlightAuthTransition.run===authSwitch&&inFlightAuthTransition.nextId===nextObservedId);
+        const committedMatches=hasCommittedAuthFor(nextObservedId,authSwitch);
+        let scheduledSwitch=null;
+        if(nextObservedId===null&&pendingLogoutSwitch!==null&&pendingLogoutSwitch===authSwitch){
+          lastObservedAuthId=null;
+          scheduledSwitch=pendingLogoutSwitch;
+        }else if(nextObservedId!==lastObservedAuthId||(!inFlightMatches&&!committedMatches)){
+          pendingLogoutSwitch=null;
+          lastObservedAuthId=nextObservedId;
+          scheduledSwitch=++authSwitch;
+          window.dispatchEvent(new CustomEvent("matchlatch:auth-transition",{detail:{user:session?.user||null,authSwitch:scheduledSwitch}}));
+        }
+        const expectedSwitch=authSwitch;
         setTimeout(()=>{
-          if(revision!==sessionRevision)return;
-          void applyAuth(session?.user||null).catch(error=>{
+          if(revision!==sessionRevision||expectedSwitch!==authSwitch||signOutInFlightSwitch===expectedSwitch)return;
+          void applyAuth(session?.user||null,scheduledSwitch).catch(error=>{
             if(revision===sessionRevision)console.warn("Account sync:",error?.message||error);
           });
         },0);
@@ -1247,7 +2248,7 @@
     look.pieces.push({
       sourceState:{status:"available",rights:"retained",redacted:false},
       type:slot.charAt(0).toUpperCase()+slot.slice(1),
-      description:String(item.title||slot).slice(0,155)+" · "+String(item.merchant||"Retailer").slice(0,65),
+      description:String(item.title||slot).trim().slice(0,155),
       searchQuery:String(item.title||slot).slice(0,165),
       target:Number(item.price)||0,
       priceAtSelection:Number(item.price)||0,
@@ -1295,7 +2296,7 @@
       inspirations:dbState.inspirations.map(x=>({id:x.id,label:x.label,createdAt:x.createdAt,collectionId:x.collectionId||""})),
       looks:dbState.looks.map(x=>({
         id:x.id,inspirationId:x.inspirationId,label:x.label,createdAt:x.createdAt,
-        saved:Boolean(x.saved),mode:x.mode,styleNotes:x.styleNotes||"",
+        saved:Boolean(x.saved),mode:x.mode,styleNotes:"",
         item:x.item?{label:x.item.label,category:x.item.category,color:x.item.color}:null
       })),
       favorites:dbState.favorites.map(x=>({lookId:x.lookId,inspirationId:x.inspirationId})),
@@ -1320,10 +2321,27 @@
     dbState=window.MatchlatchCheckoutModel.sourceTransition(dbState,ref,decision);
     persist();setState(dbState);return true;
   }
-  window.MatchlatchLibrary={applySourceTransition,captureLook,showPage,renderStyles,renderCart,renderCheckout,addRetailProduct,
+  function recordSavedLook(look,expectedUserId,expectedAuthSwitch=authSwitch){
+    if(!loggedIn()||typeof look?.id!=="string"||!look.id.trim()||!Array.isArray(look.pieces))return false;
+    if(typeof expectedUserId!=="string"||!expectedUserId.trim()||!sameAuthSession(expectedUserId,expectedAuthSwitch))return false;
+    captureAccountOriginals(activeUser.id,{looks:[look]});
+    const cleanLook=clone(look);
+    stripOpaqueLookFields({looks:[cleanLook]});
+    const prior=dbStateOwnerId===activeUser.id?clone(dbState):empty();
+    const candidate={...prior,looks:[cleanLook,...prior.looks.filter(x=>x.id!==cleanLook.id)]};
+    const {next,prev}=restoreLocalRetained(candidate);
+    dbState=stripOpaqueLookFields(window.MatchlatchCheckoutModel.sanitizeState(next,prev,{allowRetained:true}));
+    dbStateOwnerId=activeUser.id;
+    const savedLocal=writeLocalAccountState(activeUser.id,dbState);
+    refreshCounts();
+    if(activePage==="styles")renderStyles();
+    window.dispatchEvent(new Event("matchlatch:library"));
+    return savedLocal;
+  }
+  window.MatchlatchLibrary={applySourceTransition,recordSavedLook,captureLook,showPage,renderStyles,renderCart,renderCheckout,addRetailProduct,
     chooseShopItem,favoriteShopItem,cartShopItem,
     discoverySnapshot,attachInspirationPhoto:attachPhoto,
     openLook:lookId=>void reopenTree(lookId),
-    openCollection:openCollectionFromStudio,openClosetTab,startFreshStudio,requireAccount,isSignedIn:loggedIn,getUserId:()=>activeUser?.id||null};
+    openCollection:openCollectionFromStudio,openClosetTab,startFreshStudio,requireAccount,isSignedIn:loggedIn,getUserId:()=>activeUser?.id||null,getAuthSwitch:()=>authSwitch,getCommittedAuthReceipt:()=>lastCommittedAuthReceipt?clone(lastCommittedAuthReceipt):null};
   void initAuth();
 })();

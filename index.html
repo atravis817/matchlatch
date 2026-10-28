@@ -585,6 +585,7 @@
         <details class="beta-details">
           <summary><span>Advanced testing access</span><small>Only needed for beta AI features</small></summary>
           <label class="field"><span>Beta access code</span><input id="beta-code" type="password" maxlength="256" autocomplete="off" placeholder="Enter your private testing code"></label>
+          <label class="field"><input id="photo-consent" type="checkbox"> <span>I consent to send this selected photo and my current style preferences for AI styling on this request.</span></label>
         </details>
         <div class="action-row">
           <button class="primary" id="analyze" type="button">Build my look with AI &nbsp;↗</button>
@@ -749,6 +750,9 @@
       const storedFields = ["look","fit","occasion","budget","notes","aesthetic","palette","coordination","climate","sizeAudience","topSystem","topSize","bottomSystem","bottomSize","waist","inseam","dressSystem","dressSize","suitJacketSystem","suitJacketSize","suitChest","suitJacketLength","suitSleeve","suitPantSystem","suitPantSize","suitPantWaist","suitPantInseam","shoeSystem","shoeSize","shoeWidth","hatSystem","hatSize","beltSystem","beltSize","gloveSize","ringSystem","ringSize"];
       let imageData = null;
       let imageUrl = null;
+      let photoGeneration = 0;
+      let profileRevision = 0;
+      let analyzeTicket = 0;
       const defaults = {look:"Unisex",fit:"Relaxed",occasion:"Everyday",budget:"200",notes:"",aesthetic:"No preference",palette:"No preference",coordination:"Balance / let AI decide",climate:"Any season",sizeAudience:"Unisex",topSystem:"Unisex alpha",topSize:"",bottomSystem:"Unisex alpha",bottomSize:"",waist:"",inseam:"",dressSystem:"Unisex alpha",dressSize:"",suitJacketSystem:"Men's US chest (in)",suitJacketSize:"",suitChest:"",suitJacketLength:"",suitSleeve:"",suitPantSystem:"Men's waist (in)",suitPantSize:"",suitPantWaist:"",suitPantInseam:"",shoeSystem:"US men's",shoeSize:"",shoeWidth:"",hatSystem:"Unisex / adjustable",hatSize:"",beltSystem:"Unisex alpha",beltSize:"",gloveSize:"",ringSystem:"US",ringSize:""};
 
       function setStatus(message) {
@@ -820,12 +824,19 @@
       storedFields.filter(id=>!dynamicSizes.has(id)).forEach(id=>{
         const el=$(id);
         const value=saved[id]===undefined?defaults[id]:saved[id];
-        el.value=el.tagName==="SELECT"&&![...el.options].some(o=>o.value===String(value))?defaults[id]:value;
+        el.value=Array.isArray(value)?(value.length===1?value[0]:""):el.tagName==="SELECT"&&![...el.options].some(o=>o.value===String(value))?"":value;
       });
       for(const [system,size] of dynamicPairs)fillSizeOptions(system,size,saved[size] || "");
-      const saveProfile=()=>{
+      const saveProfile=(changedField)=>{
         try {
-          if(window.MatchlatchCloud?.isSignedIn?.())window.MatchlatchCloud.updateProfile(profile());
+          if(window.MatchlatchCloud?.isSignedIn?.()){
+            const rawProf=profile();
+            if(changedField&&$(changedField))rawProf[changedField]=$(changedField).value;
+            const payload=window.MatchlatchStyleProfileV12?.syncFromLegacyStudio
+              ? window.MatchlatchStyleProfileV12.syncFromLegacyStudio(rawProf,window.MatchlatchLibrary?.getUserId?.(),[changedField],({...window.MatchlatchStyleProfileV12.store.captureScope(),operationId:"legacy-"+profileRevision}))
+              : rawProf;
+            if(payload?.styleProfileV12)window.MatchlatchCloud.updateProfile(payload,({...window.MatchlatchStyleProfileV12.store.captureScope(),operationId:"legacy-"+profileRevision}));
+          }
           else return; // Browsing without an account never saves personal style preferences.
         }catch{}
       };
@@ -836,13 +847,22 @@
           try{return JSON.parse(localStorage.getItem("matchlatch-style-v1")||"null");}
           catch{return null;}
         },
-        apply:values=>{
-          const v=values&&typeof values==="object"?values:defaults;
+        apply:(values,opts={})=>{
+          profileRevision++;
+          let incoming=values;
+          if(!opts?.fromCanonicalSync&&values?.styleProfileV12){
+            const api=window.MatchlatchStyleProfileV12,scope={...api?.store?.captureScope?.(),operationId:"hydrate-"+profileRevision};
+            if(!scope?.ownerId)return;
+            const merged=api?.importCloudProfilePayload?.(scope.ownerId,values,scope);
+            if(merged?.preferences)incoming=api.mapCanonicalToLegacyStudio(merged,values);
+          }
+          const v=incoming&&typeof incoming==='object'?incoming:defaults;
           storedFields.filter(id=>!dynamicSizes.has(id)).forEach(id=>{
             const el=$(id),value=v[id]===undefined?defaults[id]:v[id];
-            el.value=el.tagName==="SELECT"&&![...el.options].some(o=>o.value===String(value))?defaults[id]:value;
+            el.value=Array.isArray(value)?(value.length===1?value[0]:""):el.tagName==="SELECT"&&![...el.options].some(o=>o.value===String(value))?"":value;
           });
           for(const [system,size] of dynamicPairs)fillSizeOptions(system,size,v[size]||"");
+
         },
         restoreGuest:()=>{
           let guest={};
@@ -850,22 +870,35 @@
           window.MatchlatchStyleProfile.apply(guest);
         }
       };
-      storedFields.forEach(id=>$(id).addEventListener("change",saveProfile));
-      ["budget","notes"].forEach(id=>$(id).addEventListener("input",saveProfile));
+      storedFields.forEach(id=>$(id).addEventListener("change",()=>{profileRevision++;saveProfile(id);}));
+      ["budget","notes"].forEach(id=>$(id).addEventListener("input",()=>{profileRevision++;saveProfile(id);}));
       dynamicPairs.forEach(([system,size])=>{
         $(system).addEventListener("change",()=>{
+          profileRevision++;
           fillSizeOptions(system,size);
-          saveProfile();
+          saveProfile(system);
         });
+      });
+      ["itemtype","itemcolor","beta-code"].forEach(id=>{
+        $(id)?.addEventListener("change",()=>{profileRevision++;});
+        $(id)?.addEventListener("input",()=>{profileRevision++;});
+      });
+      $("photo-consent")?.addEventListener("change",()=>{
+        if(!$("photo-consent").checked)photoGeneration++;
       });
 
       window.MatchlatchResetStudio=()=>{
+        photoGeneration++;
+        analyzeTicket++;
         window.MatchlatchShop?.reset?.();
         window.MatchlatchCamera?.close?.();
         imageData=null;
         if(imageUrl)URL.revokeObjectURL(imageUrl);
         imageUrl=null;
         $("photo").value="";
+        if($("photo-consent"))$("photo-consent").checked=false;
+        const analyzeBtn=$("analyze");
+        if(analyzeBtn){analyzeBtn.disabled=false;analyzeBtn.textContent="Build my look with AI ↗";}
         $("preview").removeAttribute("src");
         $("preview-box").style.display="none";
         $("studio-photo-sources").hidden=false;
@@ -879,14 +912,27 @@
         $("look-actions").replaceChildren();
         setStatus("");
       };
+      window.addEventListener("matchlatch:auth-transition",()=>{
+        photoGeneration++;
+        analyzeTicket++;
+        if($("photo-consent"))$("photo-consent").checked=false;
+        const analyzeBtn=$("analyze");
+        if(analyzeBtn){analyzeBtn.disabled=false;analyzeBtn.textContent="Build my look with AI ↗";}
+      });
 
       async function loadImage(file,fromCamera=false) {
         if (!file || !file.type.startsWith("image/")) { setStatus("Please choose an image file."); return false; }
         if (file.size > 18 * 1024 * 1024) { setStatus("That image is too large. Choose one under 18 MB."); return false; }
+        const decodeTicket = ++photoGeneration, decodeUser = window.MatchlatchLibrary?.getUserId?.() || null;
+        if($("photo-consent"))$("photo-consent").checked=false;
         const candidate = URL.createObjectURL(file);
         const img = new Image();
         try {
           await new Promise((resolve,reject) => { img.onload=resolve; img.onerror=reject; img.src=candidate; });
+          if (decodeTicket !== photoGeneration || (window.MatchlatchLibrary?.getUserId?.() || null) !== decodeUser) {
+            URL.revokeObjectURL(candidate);
+            return false;
+          }
           const ratio = Math.min(1,1024/Math.max(img.naturalWidth,img.naturalHeight));
           const canvas = document.createElement("canvas");
           canvas.width = Math.max(1,Math.round(img.naturalWidth * ratio));
@@ -895,7 +941,14 @@
           if (!ctx) throw new Error("No canvas");
           ctx.fillStyle="#ffffff";ctx.fillRect(0,0,canvas.width,canvas.height);
           ctx.drawImage(img,0,0,canvas.width,canvas.height);
-          imageData = canvas.toDataURL("image/jpeg",0.76);
+          const nextImageData = canvas.toDataURL("image/jpeg",0.76);
+          if (decodeTicket !== photoGeneration || (window.MatchlatchLibrary?.getUserId?.() || null) !== decodeUser) {
+            URL.revokeObjectURL(candidate);
+            return false;
+          }
+          photoGeneration++;
+          if($("photo-consent"))$("photo-consent").checked=false;
+          imageData = nextImageData;
           if (imageUrl) URL.revokeObjectURL(imageUrl);
           imageUrl = candidate;
           $("preview").src = candidate;
@@ -910,7 +963,9 @@
           return true;
         } catch {
           URL.revokeObjectURL(candidate);
-          setStatus("This image format could not be opened. Try a JPG or PNG.");
+          if (decodeTicket === photoGeneration && (window.MatchlatchLibrary?.getUserId?.() || null) === decodeUser) {
+            setStatus("This image format could not be opened. Try a JPG or PNG.");
+          }
           return false;
         }
       }
@@ -956,6 +1011,10 @@
           setStatus("Choose an item type and main color first.");
           return;
         }
+        photoGeneration++;
+        analyzeTicket++;
+        const analyzeBtn=$("analyze");
+        if(analyzeBtn){analyzeBtn.disabled=false;analyzeBtn.textContent="Build my look with AI ↗";}
         const choices = {
           top:["bottoms","shoes","lightweight outerwear"],
           bottom:["top","shoes","accessory"],
@@ -1028,9 +1087,9 @@
         return element;
       }
 
-      function render(data) {
+      function render(data,renderedProfile=profile(),renderedImage=imageData) {
         const isAI = data.mode === "ai";
-        const p = profile();
+        const p = renderedProfile || profile();
         $("result-title").textContent = isAI ? "Your photo, styled." : "Your guided look.";
         $("mode").textContent = isAI ? "AI PHOTO STYLING" : "GUIDED STYLING";
         $("found-title").textContent = data.item.label || "Your inspiration piece";
@@ -1059,7 +1118,7 @@
           row.append(left,link);list.append(row);
         });
         $("results").style.display="block";
-        window.MatchlatchLibrary?.captureLook(data,imageData,p);
+        window.MatchlatchLibrary?.captureLook(data,renderedImage,p);
         window.MatchlatchShop?.init(data,p);
         window.MatchlatchStudioFlow?.open("look");
         window.scrollTo({top:0,behavior:"auto"});
@@ -1075,23 +1134,31 @@
           return;
         }
         if (!$("beta-code").value) { document.querySelector(".beta-details").open=true; $("beta-code").focus(); setStatus("Enter your private beta access code for AI analysis."); return; }
+        if (!$("photo-consent")?.checked) { document.querySelector(".beta-details").open=true; $("photo-consent")?.focus(); setStatus("Confirm photo consent before using AI photo styling."); return; }
+        const requestTicket=++analyzeTicket,requestGeneration=photoGeneration,requestProfileRevision=profileRevision,requestImage=imageData,requestProfile=profile(),requestUser=window.MatchlatchLibrary?.getUserId?.()||null,requestAuthSwitch=window.MatchlatchLibrary?.getAuthSwitch?.();
+        const isCurrent=()=>requestTicket===analyzeTicket&&requestGeneration===photoGeneration&&requestProfileRevision===profileRevision&&imageData===requestImage&&$("photo-consent")?.checked===true&&(window.MatchlatchLibrary?.getUserId?.()||null)===requestUser&&window.MatchlatchLibrary?.getAuthSwitch?.()===requestAuthSwitch;
         const button=$("analyze");
         button.disabled=true;button.textContent="CURATING YOUR LOOK…";
         setStatus("Styling your photo…");
         try {
-          const response=await fetch("/api/analyze",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({image:imageData,profile:profile(),betaCode:$("beta-code").value})});
+          const token=(await window.MatchlatchAuth?.client?.auth.getSession())?.data?.session?.access_token;
+          if (!isCurrent()) return;
+          const response=await fetch("/api/analyze",{method:"POST",headers:{"content-type":"application/json",...(token?{Authorization:"Bearer "+token}:{})},body:JSON.stringify({image:requestImage,profile:requestProfile,betaCode:$("beta-code").value,consent:$("photo-consent").checked===true})});
+          if (!isCurrent()) return;
           let data;
           try { data=await response.json(); } catch { throw new Error("Photo styling is temporarily unavailable. Try Guided Styling."); }
+          if (!isCurrent()) return;
           if (!response.ok) {
             if (data.error === "AI_NOT_CONFIGURED") throw new Error("Photo styling is unavailable right now. Try Guided Styling.");
             if (data.error === "BETA_ACCESS_DENIED") throw new Error("That access code didn't work. Check it and try again.");
+            if (data.error === "AI_USAGE_LIMITED" || response.status === 401 || response.status === 403 || response.status === 429) throw new Error(data.message || data.error || "Photo styling is unavailable for this request.");
             throw new Error("We couldn't style that photo right now. Please try again.");
           }
           if (!data.item || !Array.isArray(data.pieces)) throw new Error("We couldn't finish styling your photo. Please try again.");
-          render(data);
+          render(data,requestProfile,requestImage);
           setStatus("Your look is ready.");
-        } catch (error) { setStatus(error.message || "Analysis failed. Guided Styling is still available."); }
-        finally { button.disabled=false;button.textContent="Build my look with AI ↗"; }
+        } catch (error) { if (isCurrent()) setStatus(error.message || "Analysis failed. Guided Styling is still available."); }
+        finally { if (requestTicket === analyzeTicket) { button.disabled=false;button.textContent="Build my look with AI ↗"; } }
       });
     })();
   
@@ -1101,6 +1168,10 @@
   <script src="/checkout-model.js" defer></script>
   <script src="/checkout-experience.js" defer></script>
   <script src="/library.js" defer></script>
+  <script src="/preference-definitions.js" defer></script>
+  <script src="/style-profile-client.js" defer></script>
+  <script src="/unlock-your-style.js" defer></script>
+  <script src="/feel-you.js" defer></script>
   <script src="/retailer-match.js" defer></script>
   <script src="/outfit-tree.js" defer></script>
   <script src="/savings.js" defer></script>

@@ -85,6 +85,16 @@ function renderWorkspace(){
   if(!lib()?.requireAccount?.(openPreferences))return;
   openPreferences();
  },"destination-link quiet"));
+ context.append(button("Unlock Your Style (≤15 steps) ↗",()=>{
+  const openUys=()=>{
+   if(lib()?.showPage?.("account")!==false){
+    window.MatchlatchMeFlow?.open("preferences");
+    window.MatchlatchActiveFeelYouHub?.openOnboarding?.();
+   }
+  };
+  if(!lib()?.requireAccount?.(openUys))return;
+  openUys();
+ },"destination-link quiet"));
  target.append(context);
  const actions=el("div","studio-entry-grid");
  const newCard=el("article","studio-entry studio-entry-primary");
@@ -721,7 +731,7 @@ function renderProfileLinks(){
  root.replaceChildren();
  const sections=[
   ["Display","Appearance","Light, dark or your device theme.", "me-appearance"],
-  ["Personalization","My style","Preferences, sizes and your look.", "me-preferences"],
+  ["Personalization","Feel You · My style","Unlock Your Style (≤15 steps) and all 120 style controls.", "me-preferences"],
   ["Account access","My account","Manage your sign-in and security.", "me-account-panel"],
   ["Privacy control","Privacy & data","Device data and account controls.", "me-privacy-panel"]
  ];
@@ -835,6 +845,12 @@ function renderMePreferences(){
   field?.scrollIntoView({behavior:"smooth",block:"center"});
  },"destination-link"));
  root.append(footer);
+ if(window.MatchlatchFeelYou?.mountFeelYouHub){
+  const feelYouContainer=el("section","v12-feel-you-container");
+  feelYouContainer.setAttribute("aria-label","Feel You 120 style preference hub");
+  root.append(feelYouContainer);
+  window.MatchlatchActiveFeelYouHub=window.MatchlatchFeelYou.mountFeelYouHub(feelYouContainer);
+ }
 }
 function renderClosetBridge(){
  const root=$("screen-styles");

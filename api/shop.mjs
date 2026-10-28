@@ -67,7 +67,7 @@ export async function GET(request){
   try{
     const u=new URL(request.url);
     const mode=u.searchParams.get("mode")||"search";
-    if(['unified','unified-capabilities'].includes(mode))return unifiedSearch(request);
+    if(['unified','unified-capabilities'].includes(mode)||(process.env.VERCEL_ENV==='preview'&&process.env.MATCHLATCH_SHOPIFY_FIRST_PHASE==='true'&&mode==='search'))return unifiedSearch(request);
     if(mode==='studio-demo'){
       if(process.env.VERCEL_ENV!=='preview')return reply({error:'Not found'},404);
       if(!allowRequest(request,'studio-demo',30))return reply({error:'Too many demonstration requests.'},429);
@@ -92,7 +92,7 @@ export async function GET(request){
         catalog:"Shopify Global Catalog + approved Awin feeds",
         access:"Shopify live catalog and approved, verified Awin merchant-feed snapshots; no website crawling",
         studioDiscovery:STUDIO_PERMISSIONS,
-        automaticDiscovery:{enabled:globalDiscoveryPolicy().enabled,ownerOnly:true,publicEnabled:false},
+        automaticDiscovery:{enabled:globalDiscoveryPolicy().enabled&&process.env.MATCHLATCH_SHOPIFY_FIRST_PHASE!=='true',ownerOnly:true,publicEnabled:false},
         studioDemoAvailable:process.env.VERCEL_ENV==='preview',
         retailerDirectoryAvailable:false,
         retailerNames:[],

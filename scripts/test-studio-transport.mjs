@@ -25,7 +25,7 @@ class Node {
 }
 function fixture({configured=true,legacyReady=false,styleResponse,tokenWait,capabilityResponse}={}){
  const host=new Node('div'),events={},calls=[];let signed=true;const document={activeElement:null,createElement(tag){const n=new Node(tag);n.document=this;return n;},createTextNode(text){const n=new Node('#text',text);n.document=this;return n;},getElementById(id){return id==='catalog-studio'?host:host.querySelector('#'+id);},querySelector(){return null;}};host.document=document;
- const window={MatchlatchLibrary:{isSignedIn:()=>signed,requireAccount(){}},MatchlatchAuth:{client:{auth:{getSession:async()=>{if(tokenWait)await tokenWait();return {data:{session:signed?{access_token:'synthetic-session'}:null}};}}}},addEventListener:(t,f)=>(events[t]??=[]).push(f),dispatchEvent:e=>(events[e.type]||[]).forEach(f=>f(e))};
+ const window={MatchlatchLibrary:{isSignedIn:()=>signed,getUserId:()=>signed?'synthetic-owner':null,getAuthSwitch:()=>signed?1:2,requireAccount(){}},MatchlatchAuth:{client:{auth:{getSession:async()=>{if(tokenWait)await tokenWait();return {data:{session:signed?{access_token:'synthetic-session'}:null}};}}}},addEventListener:(t,f)=>(events[t]??=[]).push(f),dispatchEvent:e=>(events[e.type]||[]).forEach(f=>f(e))};
  const context=vm.createContext({document,window,Event:class {constructor(type){this.type=type;}},CustomEvent:class{constructor(type,options){this.type=type;this.detail=options.detail;}},URLSearchParams,Intl,console,fetch:async(path,opts)=>{
  calls.push({path,opts,body:opts.body?JSON.parse(opts.body):null});
  if(path.includes('capabilities'))return capabilityResponse?capabilityResponse(calls.at(-1)):Response.json({catalogAvailable:true,staff:false,aiReady:legacyReady,userInputAIConfigured:configured});

@@ -22,7 +22,10 @@ test('actual cloud cache and pull scrub stale licensed rows while retaining user
  await new Promise(resolve=>setImmediate(resolve));
  assert.ok(writes.some(r=>r.kind==='cart'&&r.payload.sourceState.redacted===true&&!r.payload.productImage));
  sync.queueState({cart:[payload]});await sync.setUser(null);
- assert.equal(cache.has('matchlatch-cloud-cache-v1-a'),false);
+ assert.equal(cache.has('matchlatch-cloud-cache-v1-a'),true);
+ const savedAfterSignOut=JSON.parse(cache.get('matchlatch-cloud-cache-v1-a'));
+ assert.equal(savedAfterSignOut.state.cart[0].productImage,undefined);
+ assert.equal(savedAfterSignOut.state.cart[0].notes,'My note');
  }finally{if(sync)await sync.setUser(null);for(const [k,v] of Object.entries(prior)){if(v===undefined)delete globalThis[k];else globalThis[k]=v;}}
 });
 
@@ -36,7 +39,7 @@ test('actual cached deletion keeps its tombstone but never caches or uploads mer
  const query={select(){return this;},eq(){return this;},order(){return this;},async range(){return {data:[]};},async upsert(rows){writes.push(...rows);return {};}};
  const code=await readFile(new URL('../cloud-sync.js',import.meta.url),'utf8');const {createCloudSync}=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'));
  sync=createCloudSync({from:()=>query},{setState(){},setGuest(){},applyProfile(){}});await sync.setUser({id:'a'});await new Promise(resolve=>setImmediate(resolve));
- assert.equal(writes[0].is_deleted,true);assert.deepEqual(writes[0].payload,{id:'deleted'});assert.ok(!cache.get('matchlatch-cloud-cache-v1-a').includes('LICENSED_DELETED_TEXT'));assert.ok(!cache.get('matchlatch-cloud-cache-v1-a').includes('deleted.jpg'));
+ assert.equal(writes[0].is_deleted,true);assert.deepEqual(writes[0].payload,{id:'deleted',_recordRevision:1});assert.ok(!cache.get('matchlatch-cloud-cache-v1-a').includes('LICENSED_DELETED_TEXT'));assert.ok(!cache.get('matchlatch-cloud-cache-v1-a').includes('deleted.jpg'));
  }finally{if(sync)await sync.setUser(null);for(const [k,v] of Object.entries(prior)){if(v===undefined)delete globalThis[k];else globalThis[k]=v;}}
 });
 
@@ -213,12 +216,14 @@ test('scoped authorized restoration heals default-denied local cache while prese
  const collidingIdSanitized=model.sanitizeState({looks:[restoredRemote,restoredRemote]},{looks:[defaultDeniedLocal]});
  assert.equal(collidingIdSanitized.looks[0].pieces[0].sourceState.redacted,true);
  // 5. Deliberate authorized restoration heals default-denied local cache across cloud pull with zero redaction writebacks.
+ const activeRestoration={...restoration,expiresAt:'2026-11-20T20:00:00Z'};
+ const activeRestoredRemote=makeLook('look-restore',{},{sourceState:{status:'available',rights:'retained',redacted:false,restoration:activeRestoration}});
  const cache=new Map([['matchlatch-cloud-cache-v1-owner-1',JSON.stringify({state:{looks:[defaultDeniedLocal]},pending:[]})]]),writes=[];
  let shown,sync;
  try{
   globalThis.window={MatchlatchCheckoutModel:model,addEventListener(){}};globalThis.document={addEventListener(){},visibilityState:'hidden'};
   globalThis.localStorage={getItem:k=>cache.get(k),setItem:(k,v)=>cache.set(k,v),removeItem:k=>cache.delete(k)};
-  const query={select(){return this;},eq(){return this;},order(){return this;},async range(){return {data:[{kind:'looks',record_id:'look-restore',payload:restoredRemote,is_deleted:false}]};},async upsert(rows){writes.push(...rows);return {};}};
+  const query={select(){return this;},eq(){return this;},order(){return this;},async range(){return {data:[{kind:'looks',record_id:'look-restore',payload:activeRestoredRemote,is_deleted:false}]};},async upsert(rows){writes.push(...rows);return {};}};
   const code=await readFile(new URL('../cloud-sync.js',import.meta.url),'utf8');
   const {createCloudSync}=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'));
   sync=createCloudSync({from:()=>query},{setState:s=>{shown=s;},setGuest(){},applyProfile(){}});
@@ -227,7 +232,173 @@ test('scoped authorized restoration heals default-denied local cache while prese
   assert.equal(shown.looks[0].pieces[0].description,'BASALT S/N Jersey 3/4 Sleeve Crop Top Tee');
   assert.equal(shown.looks[0].pieces[0].productImage,'https://cdn.shopify.com/s/files/1/0791/5749/3954/files/Gemini_Generated_Image_gxqvlagxqvlagxqv.png?v=1791808816');
   assert.equal(shown.looks[0].pieces[0].sourceState.redacted,false);
-  assert.deepEqual(shown.looks[0].pieces[0].sourceState.restoration,restoration);
+  assert.deepEqual(shown.looks[0].pieces[0].sourceState.restoration,activeRestoration);
   assert.equal(writes.length,0);
  }finally{if(sync)await sync.setUser(null);for(const [k,v] of Object.entries(prior)){if(v===undefined)delete globalThis[k];else globalThis[k]=v;}}
+});
+
+test('W01 D1/D2/D3 and P1/P2/P3: durable original preservation in recovery snapshot, late-pull ACK protection, and conflict-upload blocking',async()=>{
+ const prior={window:globalThis.window,document:globalThis.document,localStorage:globalThis.localStorage};
+ const cache=new Map(),idbStore=new Map(),writes=[],archived=[];
+ let appliedProfile=undefined,sync;
+ try{
+  globalThis.window={MatchlatchCheckoutModel:model,addEventListener(){}};
+  globalThis.document={addEventListener(){},visibilityState:'hidden'};
+  globalThis.localStorage={getItem:k=>cache.get(k),setItem:(k,v)=>cache.set(k,v),removeItem:k=>cache.delete(k)};
+  let pausePull=false,resolveDelayedPull=null;
+  let remoteRows=[{kind:'profile',record_id:'preferences',payload:{P001:'old-remote'},is_deleted:false}];
+  const query={
+   select(){return this;},eq(){return this;},order(){return this;},
+   async range(){
+    if(pausePull)return await new Promise(resolve=>{resolveDelayedPull=resolve;});
+    return {data:remoteRows};
+   },
+   async upsert(rows){writes.push(...rows);return {};}
+  };
+  const code=await readFile(new URL('../cloud-sync.js',import.meta.url),'utf8');
+  const {createCloudSync}=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'));
+  // Seed conflicted equal-revision profile in localStorage vs IDB to verify D3 blocks automatic upload
+  cache.set('matchlatch-cloud-cache-v1-u1',JSON.stringify({
+   state:{looks:[{id:'look-orig',styleNotes:'Opaque original note v1',derivedImage:'data:image/png;base64,AAA',pieces:[]}]},
+   pending:[{kind:'profile',record_id:'preferences',payload:{P001:'tab-a'},is_deleted:false,profileRevision:5,profileUpdatedAt:5}],
+   profile:{P001:'tab-a'},profilePresent:true,profileEdited:true,profileState:'pending_edit',profileRevision:5,profileUpdatedAt:5,updatedAt:10
+  }));
+  idbStore.set('u1',{
+   state:{looks:[{id:'look-orig',styleNotes:'Opaque original note v2',merchantSnapshot:{shop:'test'},pieces:[]}]},
+   pending:[{kind:'profile',record_id:'preferences',payload:{P001:'tab-b'},is_deleted:false,profileRevision:5,profileUpdatedAt:5}],
+   profile:{P001:'tab-b'},profilePresent:true,profileEdited:true,profileState:'pending_edit',profileRevision:5,profileUpdatedAt:5,updatedAt:11
+  });
+  sync=createCloudSync({from:()=>query},{
+   setState(){},setGuest(){},
+   applyProfile:p=>{appliedProfile=p;},
+   archiveImportedOriginals:(uid,root)=>archived.push({uid,root}),
+   async loadAccountRecovery(uid){return {ok:true,status:'ok',snapshot:idbStore.get(uid)||null};},
+   async saveAccountRecovery(uid,snap){idbStore.set(uid,JSON.parse(JSON.stringify(snap)));return true;}
+  });
+  await sync.setUser({id:'u1'});
+  await new Promise(resolve=>setImmediate(resolve));
+  // D1/P1: Reconciled recovery snapshot in IDB and localStorage retains preservedHistoricalNotes (notes + opaque attachment fields) even after stripping opaque look fields
+  const savedIdb=idbStore.get('u1');
+  assert.equal(savedIdb.state.looks[0].styleNotes,undefined);
+  assert.equal(savedIdb.state.looks[0].derivedImage,undefined);
+  assert.deepEqual(savedIdb.state.preservedHistoricalNotes['look-orig'].notes,['Opaque original note v1','Opaque original note v2']);
+  assert.deepEqual(savedIdb.state.preservedHistoricalNotes['look-orig'].fields.derivedImage,[JSON.stringify('data:image/png;base64,AAA')]);
+  assert.deepEqual(savedIdb.state.preservedHistoricalNotes['look-orig'].fields.merchantSnapshot,['{"shop":"test"}']);
+  // D3: Unresolved equal-revision profile conflict sets profileConflict=true and blocks automatic cloud upsert of profile:preferences
+  assert.equal(savedIdb.profileConflict,true);
+  assert.equal(writes.some(w=>w.kind==='profile'&&w.record_id==='preferences'),false);
+  // Explicit user clear resolves conflict, assigns revision 6, and flushes acked_clear
+  sync.queueProfile(null);
+  await new Promise(r=>setTimeout(r,400));
+  assert.equal(writes.some(w=>w.kind==='profile'&&w.record_id==='preferences'&&w.is_deleted===true),true);
+  assert.equal(appliedProfile,null);
+  // D2 (part 1): Genuine in-flight pull race — start a pull and pause it mid-flight while a local profile edit + ACK completes, then resolve the stale pull
+  pausePull=true;
+  sync.retry();
+  await new Promise(r=>setTimeout(r,30));
+  assert.equal(typeof resolveDelayedPull,'function');
+  // While pull is paused in-flight, user edits profile to revision 7 and flush ACKs it
+  sync.queueProfile({P001:'fresh-local-rev7'});
+  await new Promise(r=>setTimeout(r,400));
+  assert.deepEqual(appliedProfile,{P001:'fresh-local-rev7'});
+  // Now resolve the delayed pull that started BEFORE the rev 7 edit/ACK with stale remote data
+  const finishPull=resolveDelayedPull;
+  pausePull=false;
+  finishPull({data:[{kind:'profile',record_id:'preferences',payload:{P001:'stale-inflight'},is_deleted:false}]});
+  await new Promise(r=>setTimeout(r,50));
+  assert.deepEqual(appliedProfile,{P001:'fresh-local-rev7'});
+  // D2 (part 2): Unversioned divergent remote row on subsequent pull cannot overwrite acknowledged edit or inherit revision 7
+  remoteRows=[{kind:'profile',record_id:'preferences',payload:{P001:'stale-unversioned'},is_deleted:false}];
+  sync.retry();
+  await new Promise(r=>setTimeout(r,50));
+  assert.deepEqual(appliedProfile,{P001:'fresh-local-rev7'});
+  const afterD2=JSON.parse(cache.get('matchlatch-cloud-cache-v1-u1'));
+  assert.deepEqual(afterD2.profile,{P001:'fresh-local-rev7'});
+  assert.equal(afterD2.profileState,'acked_edit');
+  assert.equal(afterD2.profileRevision,7);
+  assert.equal(afterD2.profileConflict,true);
+ }finally{if(sync)await sync.setUser(null);for(const [k,v] of Object.entries(prior)){if(v===undefined)delete globalThis[k];else globalThis[k]=v;}}
+});
+
+test('Q8 / W01-01 & P3: ACKed non-profile record update and deletion tombstone are pruned from localStorage/IDB on saveCache and never replay or resurrect on reload',async()=>{
+ const prior={window:globalThis.window,document:globalThis.document,localStorage:globalThis.localStorage};
+ const cache=new Map(),idbStore=new Map(),writes=[];
+ let shown=null,sync1=null,sync2=null;
+ try{
+  globalThis.window={MatchlatchCheckoutModel:model,addEventListener(){}};
+  globalThis.document={addEventListener(){},visibilityState:'hidden'};
+  globalThis.localStorage={getItem:k=>cache.get(k),setItem:(k,v)=>cache.set(k,v),removeItem:k=>cache.delete(k)};
+  let remoteRows=[];
+  const query={
+   select(){return this;},eq(){return this;},order(){return this;},
+   async range(){return {data:remoteRows};},
+   async upsert(rows){
+    writes.push(...rows);
+    for(const r of rows){
+     const idx=remoteRows.findIndex(x=>x.kind===r.kind&&x.record_id===r.record_id);
+     const rowCopy={kind:r.kind,record_id:r.record_id,payload:r.payload,is_deleted:r.is_deleted};
+     if(idx>=0)remoteRows[idx]=rowCopy;else remoteRows.push(rowCopy);
+    }
+    return {};
+   }
+  };
+  const code=await readFile(new URL('../cloud-sync.js',import.meta.url),'utf8');
+  const {createCloudSync}=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'));
+  const makeSync=()=>createCloudSync({from:()=>query},{
+   setState:s=>{shown=s;},setGuest(){},applyProfile(){},
+   async loadAccountRecovery(uid){return {ok:true,status:'ok',snapshot:idbStore.get(uid)||null};},
+   async saveAccountRecovery(uid,snap){idbStore.set(uid,JSON.parse(JSON.stringify(snap)));return true;}
+  });
+  sync1=makeSync();
+  await sync1.setUser({id:'u-q8'});
+  await new Promise(resolve=>setImmediate(resolve));
+  // 1. Queue two collections ('col-keep' and 'col-del') and wait for flush ACK
+  sync1.queueState({
+   inspirations:[],looks:[],favorites:[],cart:[],purchases:[],
+   collections:[
+    {id:'col-keep',name:'Keep V1',createdAt:'2026-10-23T00:00:00Z'},
+    {id:'col-del',name:'Delete Me',createdAt:'2026-10-23T00:01:00Z'}
+   ]
+  });
+  // Before flush finishes, verify pending has both entries in localStorage
+  const preFlushSnap=JSON.parse(cache.get('matchlatch-cloud-cache-v1-u-q8'));
+  assert.equal(preFlushSnap.pending.length,2);
+  await new Promise(r=>setTimeout(r,420));
+  // After flush ACK + saveCache(), localStorage and IDB must have 0 pending entries and ackedRecordRevisions recorded
+  const postAckSnap=JSON.parse(cache.get('matchlatch-cloud-cache-v1-u-q8'));
+  assert.equal(postAckSnap.pending.length,0);
+  assert.equal(postAckSnap.ackedRecordRevisions['collections:col-keep'],1);
+  assert.equal(postAckSnap.ackedRecordRevisions['collections:col-del'],1);
+  // 2. Now update 'col-keep' to V2 and delete 'col-del' (tombstone) and wait for flush ACK
+  sync1.queueState({
+   inspirations:[],looks:[],favorites:[],cart:[],purchases:[],
+   collections:[
+    {id:'col-keep',name:'Keep V2',createdAt:'2026-10-23T00:00:00Z'}
+   ]
+  });
+  await new Promise(r=>setTimeout(r,420));
+  const postDelSnap=JSON.parse(cache.get('matchlatch-cloud-cache-v1-u-q8'));
+  assert.equal(postDelSnap.pending.length,0);
+  assert.equal(postDelSnap.ackedRecordRevisions['collections:col-keep'],2);
+  assert.equal(postDelSnap.ackedRecordRevisions['collections:col-del'],2);
+  assert.equal(postDelSnap.ackedDeletedRecords['collections:col-del'],2);
+  assert.equal(postDelSnap.state.collections.length,1);
+  assert.equal(postDelSnap.state.collections[0].id,'col-keep');
+  assert.equal(postDelSnap.state.collections[0].name,'Keep V2');
+  // 3. Simulate reload with a brand-new sync instance — zero pending replay and deleted item stays deleted
+  await sync1.setUser(null);
+  sync1=null;
+  const writesBeforeReload=writes.length;
+  sync2=makeSync();
+  await sync2.setUser({id:'u-q8'});
+  await new Promise(r=>setTimeout(r,420));
+  assert.equal(writes.length,writesBeforeReload);
+  assert.equal(shown.collections.length,1);
+  assert.equal(shown.collections[0].id,'col-keep');
+  assert.equal(shown.collections[0].name,'Keep V2');
+ }finally{
+  if(sync1)await sync1.setUser(null);
+  if(sync2)await sync2.setUser(null);
+  for(const [k,v] of Object.entries(prior)){if(v===undefined)delete globalThis[k];else globalThis[k]=v;}
+ }
 });

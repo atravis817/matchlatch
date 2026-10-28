@@ -28,7 +28,9 @@ export async function rpc(name,body,{retries=2,signal}={}){
   try{
    const r=await fetch(base+'/rest/v1/rpc/'+name,{method:'POST',headers:{apikey:secret,Authorization:'Bearer '+secret,'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.any([AbortSignal.timeout(20000),...(signal?[signal]:[])]),redirect:'error'});
    if(!r.ok){const e=Error('Database RPC '+name+' HTTP '+r.status);e.retryable=r.status===429||r.status>=500;throw e;}
-   return await r.json();
+   if(r.status===204)return null;
+   const text=typeof r.text==='function'?await r.text():null;
+   return text!==null?(text.trim()?JSON.parse(text):null):await r.json();
   }catch(e){if(attempt>=retries||e.retryable===false)throw e;await wait(250*2**attempt);}
  }
 }

@@ -23,7 +23,7 @@ test('actual form prevents duplicate requests, shows loading and retains input a
  const host=new Node('div'),document={createElement:tag=>new Node(tag),createTextNode:text=>new Node('text',text),getElementById:id=>id==='catalog-studio'?host:null,querySelector:()=>null};
  let calls=0,payload,resolve;
  const response=new Promise(r=>resolve=r);
- const window={MatchlatchLibrary:{isSignedIn:()=>true,requireAccount(){}},MatchlatchStyleProfile:{get:()=>({topSize:'M',shoeSize:'10',fit:'Relaxed'})},addEventListener(){},dispatchEvent(){}};
+ const window={MatchlatchLibrary:{isSignedIn:()=>true,getUserId:()=>'synthetic-owner',getAuthSwitch:()=>1,requireAccount(){}},MatchlatchStyleProfile:{get:()=>({topSize:'M',shoeSize:'10',fit:'Relaxed'})},addEventListener(){},dispatchEvent(){}};
  vm.runInNewContext(source,{document,window,fetch:async(path,opts)=>{if(path.includes('capabilities'))return Response.json({catalogAvailable:false,aiReady:true,staff:true});calls++;payload=JSON.parse(opts.body);return response;},Response,URLSearchParams,Intl,console,CustomEvent:class{constructor(type,options){this.type=type;this.detail=options.detail;}}});
  const walk=n=>[n,...n.children.flatMap(walk)];const form=walk(host).find(n=>n.tagName==='form'),fields=form.children.filter(n=>n.tagName==='label');
  fields[0].children[0].value='Everyday';fields[1].children[0].value='Casual';fields[2].children[0].value='100';fields.find(n=>n.children.some(c=>c.tagName==='textarea')).children[0].value='No red, black sneakers';fields.find(n=>n.children.some(c=>c.attrs.type==='checkbox')).children[0].checked=true;
