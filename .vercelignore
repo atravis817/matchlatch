@@ -1,0 +1,17 @@
+# Proposed deployment ignore for MSG-054 129-file integrated staging (MSG-068)
+# Retains policies/commerce-policy.json as SERVER_BUILD_INPUT (imported by lib/commerce-policy.mjs)
+.git/
+.env
+.env.*
+supabase/
+sql/
+docs/
+policies/commerce-policy.sha256
+*.md
+scripts/test-*.mjs
+scripts/customer-target-test-helpers.mjs
+scripts/audit.mjs
+scripts/check-commerce-policy.mjs
+scripts/checkout-v2-fixtures.mjs
+scripts/sync-awin-feeds.mjs
+node_modules/

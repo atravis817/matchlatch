@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {resolveServerServiceCustomerTarget,isAllowedCustomerAccountingRpc} from '../lib/customer-target-selector.mjs';
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 export function stableProduct(product){
  const {feed_imported_at,valid_until,source_hash,source_checked_at,content_changed_at,content_hash,...data}=product;
@@ -15,14 +16,22 @@ export function contentOutcome(prior,incoming){
 export function writeApproval(){
  if(process.env.MATCHLATCH_SHOPIFY_FIRST_PHASE==='true')throw Error('Awin writes are frozen during Shopify validation');
  if(process.env.VERCEL_ENV!=='preview'||process.env.MATCHLATCH_CATALOG_WRITES_APPROVED!=='true'||process.env.MATCHLATCH_FEED_FRESHNESS_V2!=='true')throw Error('Catalog writes paused: Preview approval and installed v2 protocol required');
+ const target=resolveServerServiceCustomerTarget('awin_bulk_import',process.env);
+ if(!target.ok)throw Object.assign(Error('Awin bulk import is deferred and unsupported on the isolated customer target'),{code:'DEFERRED_AWIN_PURPOSE_DENIED',reason:target.reason});
 }
 export function importBound(value,fallback,ceiling=899){
  const n=Number(value??fallback);if(!Number.isInteger(n)||n<1||n>ceiling)throw Error('Invalid controlled import bound');return n;
 }
 export const productHash=product=>createHash('sha256').update(JSON.stringify(stableProduct(product))).digest('hex');
-export async function rpc(name,body,{retries=2,signal}={}){
- const base=process.env.MATCHLATCH_SUPABASE_URL,secret=process.env.SUPABASE_SERVICE_ROLE_KEY;
- if(!/^https:\/\/[a-z0-9-]+\.supabase\.co$/.test(base||'')||!secret)throw Error('Missing trusted database configuration');
+export async function rpc(name,body,{retries=2,signal,env=process.env,reviewedBinding}={}){
+ if(!isAllowedCustomerAccountingRpc(name)){
+  throw Object.assign(Error('Unsupported or deferred RPC purpose denied'),{retryable:false,code:'RPC_PURPOSE_DENIED'});
+ }
+ const target=resolveServerServiceCustomerTarget('customer_accounting_rpc',env,reviewedBinding!==undefined?{reviewedBinding}:undefined);
+ if(!target.ok){
+  throw Object.assign(Error('Missing trusted database configuration'),{retryable:false,code:'CUSTOMER_TARGET_DENIED',reason:target.reason});
+ }
+ const base=target.url,secret=target.serviceKey;
  for(let attempt=0;;attempt++){
   signal?.throwIfAborted();
   try{

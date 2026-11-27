@@ -1,3 +1,4 @@
+import {paidAIUnavailable} from '../lib/ai-accounting-gate.mjs';
 import { timingSafeEqual } from "node:crypto";
 import { clean as cleanText, session } from "../lib/catalog-server.mjs";
 import { allowRequest } from "../lib/request-limits.mjs";
@@ -59,6 +60,8 @@ export async function POST(request) {
   if (process.env.VERCEL_ENV !== "preview") {
     return json({ error: "Preview photo styling is disabled outside preview deployments." }, 403);
   }
+  const hold=paidAIUnavailable();
+  if(hold)return json({error:hold.message,code:hold.code,aiProcessing:false,model:null},hold.status);
   if (process.env.MATCHLATCH_SHOPIFY_FIRST_PHASE === "true") {
     return json({ error: "Photo styling is unavailable right now." }, 403);
   }
@@ -299,6 +302,8 @@ export async function POST(request) {
 export function GET(request) {
   if (process.env.VERCEL_ENV !== "preview") return json({ error: "Not found" }, 404);
   if (request && !allowRequest(request, "analyze-status", 20)) return json({ error: "Rate limited" }, 429);
+  const hold=paidAIUnavailable();
+  if(hold)return json({status:"accounting_unavailable",code:hold.code,message:hold.message,ready:false,aiProcessing:false},hold.status);
   const keyReady = Boolean(process.env.OPENAI_API_KEY);
   const betaReady = Boolean(process.env.MATCHLATCH_BETA_CODE && process.env.MATCHLATCH_BETA_CODE.length >= 16);
   const modelApproved = (process.env.OPENAI_MODEL || APPROVED_MODEL) === APPROVED_MODEL;
