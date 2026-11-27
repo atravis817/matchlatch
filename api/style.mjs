@@ -35,7 +35,8 @@ export async function POST(request){
   if(process.env.VERCEL_ENV!=='preview')return json({error:'Styling is available in Preview only.'},503);
   if(request.headers.get('origin')&&request.headers.get('origin')!==new URL(request.url).origin)return json({error:'Cross-origin request denied.'},403);
   let account;try{account=await session(request);}catch(err){if(err?.code==='CUSTOMER_TARGET_DENIED')return json({error:'Styling is temporarily unavailable.'},503);throw err;}if(!account)return json({error:'Sign in to personalize or save a look.'},401);
-  if(process.env.MATCHLATCH_DURABLE_RATE_LIMIT==='true'){const rl=await allowRequestDurable(request,'style',20,{principalId:account.user.id,failClosed:true});if(!rl.allowed)return json({error:rl.status===429?'Too many styling requests. Retry shortly.':'Rate-limit protection is temporarily unavailable.',code:rl.reason},rl.status);}
+  // SEC-09: Mandatory fail-closed durable rate limit bound to verified principal in hosted Preview.
+  const rl=await allowRequestDurable(request,'style',20,{principalId:account.user.id,failClosed:true});if(!rl.allowed)return json({error:rl.status===429?'Too many styling requests. Retry shortly.':'Rate-limit protection is temporarily unavailable.',code:rl.reason},rl.status);
   const raw=await request.text();if(raw.length>2250000)return json({error:'Request too large.'},413);
   let input;try{input=JSON.parse(raw);}catch{return json({error:'Invalid request.'},400);}
   if(!input||typeof input!=='object'||Array.isArray(input))return json({error:'Invalid request.'},400);
@@ -166,7 +167,7 @@ export async function POST(request){
    const quota=await rpc('matchlatch_ai_reserve',{p_user:account.user.id},{retries:0,signal:request.signal});if(quota?.allowed!==true)return json({error:'Today’s styling limit is reached. Catalog search remains available.'},429);
    if(typeof quota.usage_id!=='string'||!quota.usage_id.trim())return json({error:'AI usage reservation could not be confirmed. Use catalog search.'},503);
    usageId=quota.usage_id;
-   if(quota.alert&&process.env.MATCHLATCH_AI_ALERT_RECONCILED!=='true'){
+   if(quota.alert){
     console.warn('Development AI budget alert: reserved usage reached $3 — halting new paid AI calls for reconciliation');
     usageKnown=true;
     await meter('halted_budget_alert');
