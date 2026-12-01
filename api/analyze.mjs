@@ -75,11 +75,11 @@ export async function POST(request) {
     return json({ error: "Too many photo analysis requests. Please wait a minute and try again." }, 429);
   }
 
-  const apiKey = process.env.OPENAI_API_KEY;
+  const apiKey = process.env.MATCHLATCH_PREVIEW_OPENAI_API_KEY;
   const betaCode = process.env.MATCHLATCH_BETA_CODE;
   if (!apiKey || !betaCode || betaCode.length < 16) {
     const missing = [
-      ...(!apiKey ? ["OPENAI_API_KEY"] : []),
+      ...(!apiKey ? ["MATCHLATCH_PREVIEW_OPENAI_API_KEY"] : []),
       ...(!betaCode || betaCode.length < 16 ? ["MATCHLATCH_BETA_CODE (at least 16 characters)"] : [])
     ];
     return json({
@@ -196,6 +196,14 @@ export async function POST(request) {
       return false;
     }
   };
+  if (reservation.alert) {
+    console.warn("Development AI budget alert: reserved usage reached $3 — halting photo analysis for reconciliation");
+    await settle("halted_budget_alert", 0, 0);
+    return json({
+      error: "AI_BUDGET_ALERT_HALT",
+      message: "Development AI budget alert ($3) reached; paused for reconciliation."
+    }, 503);
+  }
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 30000);
@@ -304,7 +312,7 @@ export function GET(request) {
   if (request && !allowRequest(request, "analyze-status", 20)) return json({ error: "Rate limited" }, 429);
   const hold=paidAIUnavailable();
   if(hold)return json({status:"accounting_unavailable",code:hold.code,message:hold.message,ready:false,aiProcessing:false},hold.status);
-  const keyReady = Boolean(process.env.OPENAI_API_KEY);
+  const keyReady = Boolean(process.env.MATCHLATCH_PREVIEW_OPENAI_API_KEY);
   const betaReady = Boolean(process.env.MATCHLATCH_BETA_CODE && process.env.MATCHLATCH_BETA_CODE.length >= 16);
   const modelApproved = (process.env.OPENAI_MODEL || APPROVED_MODEL) === APPROVED_MODEL;
   return json({

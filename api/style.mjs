@@ -4,7 +4,7 @@ import studioRequest from '../studio-request.js';
 import checkoutModel from '../checkout-model.js';
 import {validateSaveSelection} from '../lib/style-save-selection.mjs';
 import {STUDIO_PERMISSIONS} from '../lib/shopify-discovery.mjs';
-import {allowRequest,allowRequestDurable} from '../lib/request-limits.mjs';
+import {allowRequestDurable} from '../lib/request-limits.mjs';
 import {json,session,staffAccess,retrieveCatalog,database,clean,SLOTS} from '../lib/catalog-server.mjs';
 import {intentFromText,constrainIntent,rankCandidates,groundedLook,modelJSON,catalogEmptyMessage} from '../lib/styling-engine.mjs';
 import {rpc} from '../scripts/awin-bulk.mjs';
@@ -27,16 +27,15 @@ function applyOutfitBudgetCeiling(intent,outfitBudget){
  }
 }
 export async function POST(request){
- if(!allowRequest(request,'style',20))return json({error:'Too many styling requests. Retry shortly.'},429);
  let usageId=null,usage={input_tokens:0,output_tokens:0},meterAttempted=false,usageKnown=false;
  const meter=async(outcome)=>{if(usageId&&!meterAttempted){meterAttempted=true;await rpc('matchlatch_ai_meter',{p_id:usageId,p_input:usage.input_tokens,p_output:usage.output_tokens,p_outcome:usageKnown?outcome:'failed_usage_unknown'},{retries:0});}};
  const recordUsage=value=>{usage.input_tokens+=value.input_tokens;usage.output_tokens+=value.output_tokens;usageKnown=true;};
  try{
   if(process.env.VERCEL_ENV!=='preview')return json({error:'Styling is available in Preview only.'},503);
   if(request.headers.get('origin')&&request.headers.get('origin')!==new URL(request.url).origin)return json({error:'Cross-origin request denied.'},403);
-  let account;try{account=await session(request);}catch(err){if(err?.code==='CUSTOMER_TARGET_DENIED')return json({error:'Styling is temporarily unavailable.'},503);throw err;}if(!account)return json({error:'Sign in to personalize or save a look.'},401);
-  // SEC-09: Mandatory fail-closed durable rate limit bound to verified principal in hosted Preview.
-  const rl=await allowRequestDurable(request,'style',20,{principalId:account.user.id,failClosed:true});if(!rl.allowed)return json({error:rl.status===429?'Too many styling requests. Retry shortly.':'Rate-limit protection is temporarily unavailable.',code:rl.reason},rl.status);
+  let account;try{account=await session(request);}catch(err){if(err?.code==='CUSTOMER_TARGET_DENIED')return json({error:'Styling is temporarily unavailable.'},503);throw err;}if(!account||typeof account.user?.id!=='string'||!account.user.id.trim())return json({error:'Sign in to personalize or save a look.'},401);
+  // SEC-09: Mandatory fail-closed durable rate limit bound strictly to verified project-bound principal (zero Studio IP fallback).
+  const rl=await allowRequestDurable(request,'style',20,{principalId:account.user.id,requirePrincipal:true,failClosed:true});if(!rl.allowed)return json({error:rl.status===429?'Too many styling requests. Retry shortly.':'Rate-limit protection is temporarily unavailable.',code:rl.reason},rl.status);
   const raw=await request.text();if(raw.length>2250000)return json({error:'Request too large.'},413);
   let input;try{input=JSON.parse(raw);}catch{return json({error:'Invalid request.'},400);}
   if(!input||typeof input!=='object'||Array.isArray(input))return json({error:'Invalid request.'},400);

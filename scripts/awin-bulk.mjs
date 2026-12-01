@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {resolveServerServiceCustomerTarget,isAllowedCustomerAccountingRpc} from '../lib/customer-target-selector.mjs';
+import {resolveServerServiceCustomerTarget,isAllowedCustomerAccountingRpc,buildSupabaseServiceHeaders} from '../lib/customer-target-selector.mjs';
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 export function stableProduct(product){
  const {feed_imported_at,valid_until,source_hash,source_checked_at,content_changed_at,content_hash,...data}=product;
@@ -35,7 +35,7 @@ export async function rpc(name,body,{retries=2,signal,env=process.env,reviewedBi
  for(let attempt=0;;attempt++){
   signal?.throwIfAborted();
   try{
-   const r=await fetch(base+'/rest/v1/rpc/'+name,{method:'POST',headers:{apikey:secret,Authorization:'Bearer '+secret,'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.any([AbortSignal.timeout(20000),...(signal?[signal]:[])]),redirect:'error'});
+   const r=await fetch(base+'/rest/v1/rpc/'+name,{method:'POST',headers:buildSupabaseServiceHeaders(secret,{'Content-Type':'application/json'}),body:JSON.stringify(body),signal:AbortSignal.any([AbortSignal.timeout(20000),...(signal?[signal]:[])]),redirect:'error'});
    if(!r.ok){const e=Error('Database RPC '+name+' HTTP '+r.status);e.retryable=r.status===429||r.status>=500;throw e;}
    if(r.status===204)return null;
    const text=typeof r.text==='function'?await r.text():null;
