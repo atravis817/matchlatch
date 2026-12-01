@@ -28,7 +28,7 @@ function applyOutfitBudgetCeiling(intent,outfitBudget){
 }
 export async function POST(request){
  let usageId=null,usage={input_tokens:0,output_tokens:0},meterAttempted=false,usageKnown=false;
- const meter=async(outcome)=>{if(usageId&&!meterAttempted){meterAttempted=true;const res=await rpc('matchlatch_ai_meter',{p_id:usageId,p_input:usage.input_tokens,p_output:usage.output_tokens,p_outcome:usageKnown?outcome:'failed_usage_unknown'},{retries:0});const row=Array.isArray(res)?res[0]:res;if(!row||typeof row!=='object'||row.settled!==true)throw Error('AI usage settlement not confirmed');}};
+ const meter=async(outcome)=>{if(usageId&&!meterAttempted){meterAttempted=true;const res=await rpc('matchlatch_ai_meter',{p_id:usageId,p_input:usage.input_tokens,p_output:usage.output_tokens,p_outcome:usageKnown?outcome:'failed_usage_unknown'},{retries:0});const row=Array.isArray(res)?res[0]:res;if(!row||typeof row!=='object'||Array.isArray(row)||row?.settled!==true)throw Error('AI usage settlement not confirmed');}};
  const recordUsage=value=>{usage.input_tokens+=value.input_tokens;usage.output_tokens+=value.output_tokens;usageKnown=true;};
  try{
   if(process.env.VERCEL_ENV!=='preview')return json({error:'Styling is available in Preview only.'},503);

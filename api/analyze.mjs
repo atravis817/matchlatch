@@ -201,7 +201,7 @@ export async function POST(request) {
         p_outcome: outcome
       }, { retries: 0 });
       const row = Array.isArray(res) ? res[0] : res;
-      return Boolean(row && typeof row === "object" && row.settled === true);
+      return Boolean(row && typeof row === "object" && !Array.isArray(row) && row?.settled === true);
     } catch {
       console.error("MATCHLATCH AI usage settlement failed");
       return false;

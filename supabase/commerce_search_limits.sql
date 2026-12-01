@@ -2,6 +2,7 @@
 -- Hardened for idempotent PG17 rerun safety (IF NOT EXISTS / CREATE OR REPLACE).
 alter table public.matchlatch_ai_usage add column if not exists operation text not null default 'styling';
 alter table public.matchlatch_ai_usage add column if not exists search_calls integer not null default 0;
+alter table public.matchlatch_ai_usage add column if not exists reconciled_at timestamptz;
 create or replace function public.matchlatch_commerce_reserve(p_user uuid) returns jsonb language plpgsql security invoker set search_path='' as $$
 declare spent numeric;global_count integer;mine integer;recent integer;usage_id uuid;
 begin
@@ -21,7 +22,7 @@ declare v_input integer:=greatest(0,coalesce(p_input,0));v_output integer:=great
 begin
  if p_id is null then return pg_catalog.jsonb_build_object('settled',false); end if;
  if v_outcome='reserved' then v_outcome:='invalid_outcome'; end if;
- update public.matchlatch_ai_usage set input_tokens=v_input,output_tokens=v_output,search_calls=v_calls,actual_usd=(v_input*.75+v_output*4.5)/1000000+v_calls*.01,outcome=v_outcome where id=p_id and operation='web_discovery' and outcome='reserved';
+ update public.matchlatch_ai_usage set input_tokens=v_input,output_tokens=v_output,search_calls=v_calls,actual_usd=(v_input*.75+v_output*4.5)/1000000+v_calls*.01,outcome=v_outcome where id=p_id and operation='web_discovery' and outcome='reserved' and reconciled_at is null;
  v_settled:=FOUND;
  return pg_catalog.jsonb_build_object('settled',v_settled);
 end $$;

@@ -14,8 +14,17 @@ CREATE TABLE IF NOT EXISTS public.matchlatch_ai_usage (
   actual_usd numeric,
   outcome text NOT NULL DEFAULT 'reserved',
   operation text NOT NULL DEFAULT 'styling',
-  search_calls integer NOT NULL DEFAULT 0
+  search_calls integer NOT NULL DEFAULT 0,
+  reconciled_at timestamptz,
+  reconciliation_note text,
+  reconciliation_count integer NOT NULL DEFAULT 0,
+  reconciliation_final boolean NOT NULL DEFAULT false
 );
+
+ALTER TABLE public.matchlatch_ai_usage ADD COLUMN IF NOT EXISTS reconciled_at timestamptz;
+ALTER TABLE public.matchlatch_ai_usage ADD COLUMN IF NOT EXISTS reconciliation_note text;
+ALTER TABLE public.matchlatch_ai_usage ADD COLUMN IF NOT EXISTS reconciliation_count integer NOT NULL DEFAULT 0;
+ALTER TABLE public.matchlatch_ai_usage ADD COLUMN IF NOT EXISTS reconciliation_final boolean NOT NULL DEFAULT false;
 
 CREATE INDEX IF NOT EXISTS matchlatch_ai_usage_user_time
   ON public.matchlatch_ai_usage (user_id, created_at);
@@ -93,7 +102,8 @@ BEGIN
          outcome = v_outcome
    WHERE id = p_id
      AND operation = 'styling'
-     AND outcome = 'reserved';
+     AND outcome = 'reserved'
+     AND reconciled_at IS NULL;
   v_settled := FOUND;
   RETURN pg_catalog.jsonb_build_object('settled', v_settled);
 END;
@@ -107,7 +117,8 @@ CREATE OR REPLACE FUNCTION public.matchlatch_ai_reconcile_usage(
   p_actual_usd numeric,
   p_input integer DEFAULT NULL,
   p_output integer DEFAULT NULL,
-  p_note text DEFAULT 'reconciled'
+  p_note text DEFAULT 'reconciled',
+  p_final boolean DEFAULT false
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -118,42 +129,68 @@ DECLARE
   v_outcome text;
   v_prev_usd numeric;
   v_new_usd numeric;
-  v_note text := COALESCE(NULLIF(pg_catalog.btrim(pg_catalog.left(COALESCE(p_note, ''), 30)), ''), 'reconciled');
+  v_final boolean;
+  v_count integer;
+  v_note text := COALESCE(NULLIF(pg_catalog.btrim(pg_catalog.left(COALESCE(p_note, ''), 120)), ''), 'reconciled');
 BEGIN
-  IF p_id IS NULL OR p_actual_usd IS NULL OR p_actual_usd < 0 OR p_actual_usd > 5 THEN
+  IF p_id IS NULL
+     OR p_actual_usd IS NULL
+     OR NOT (p_actual_usd >= 0 AND p_actual_usd <= 100)
+     OR p_final IS NULL
+     OR (p_input IS NOT NULL AND p_input < 0)
+     OR (p_output IS NOT NULL AND p_output < 0) THEN
     RETURN pg_catalog.jsonb_build_object('reconciled', false, 'reason', 'invalid_arguments');
   END IF;
   PERFORM pg_catalog.pg_advisory_xact_lock(9118944);
-  SELECT outcome, COALESCE(actual_usd, 0)
-    INTO v_outcome, v_prev_usd
+  SELECT outcome, COALESCE(actual_usd, 0), reconciliation_final, reconciliation_count
+    INTO v_outcome, v_prev_usd, v_final, v_count
     FROM public.matchlatch_ai_usage
    WHERE id = p_id
      FOR UPDATE;
   IF NOT FOUND THEN
     RETURN pg_catalog.jsonb_build_object('reconciled', false, 'reason', 'not_found');
   END IF;
-  IF v_outcome NOT IN (
-    'reserved',
-    'failed',
-    'failed_usage_unknown',
-    'request_failed',
-    'parse_failed',
-    'empty_output',
-    'invalid_schema',
-    'unmetered_usage_retained'
+  IF v_final THEN
+    RETURN pg_catalog.jsonb_build_object('reconciled', false, 'reason', 'already_finalized', 'outcome', v_outcome, 'actual_usd', v_prev_usd);
+  END IF;
+  IF NOT (
+    v_outcome IN (
+      'reserved',
+      'failed',
+      'failed_usage_unknown',
+      'request_failed',
+      'parse_failed',
+      'empty_output',
+      'invalid_schema',
+      'unmetered_usage_retained'
+    )
+    OR pg_catalog.left(v_outcome, 5) = 'http_'
   ) THEN
     RETURN pg_catalog.jsonb_build_object('reconciled', false, 'reason', 'outcome_not_reconcilable', 'outcome', v_outcome);
+  END IF;
+  IF p_actual_usd < v_prev_usd THEN
+    RETURN pg_catalog.jsonb_build_object('reconciled', false, 'reason', 'non_monotonic_decrease', 'previous_usd', v_prev_usd, 'requested_usd', p_actual_usd);
   END IF;
   v_new_usd := GREATEST(v_prev_usd, p_actual_usd);
   UPDATE public.matchlatch_ai_usage
      SET input_tokens = CASE WHEN p_input IS NOT NULL THEN GREATEST(input_tokens, p_input) ELSE input_tokens END,
          output_tokens = CASE WHEN p_output IS NOT NULL THEN GREATEST(output_tokens, p_output) ELSE output_tokens END,
          actual_usd = v_new_usd,
-         outcome = CASE WHEN v_note = 'reserved' THEN 'reconciled' ELSE v_note END
+         reconciled_at = pg_catalog.now(),
+         reconciliation_note = v_note,
+         reconciliation_count = v_count + 1,
+         reconciliation_final = p_final
    WHERE id = p_id;
-  RETURN pg_catalog.jsonb_build_object('reconciled', true, 'previous_usd', v_prev_usd, 'actual_usd', v_new_usd);
+  RETURN pg_catalog.jsonb_build_object(
+    'reconciled', true,
+    'outcome', v_outcome,
+    'previous_usd', v_prev_usd,
+    'actual_usd', v_new_usd,
+    'reconciliation_count', v_count + 1,
+    'reconciliation_final', p_final
+  );
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.matchlatch_ai_reconcile_usage(uuid, numeric, integer, integer, text) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.matchlatch_ai_reconcile_usage(uuid, numeric, integer, integer, text) TO service_role;
+REVOKE ALL ON FUNCTION public.matchlatch_ai_reconcile_usage(uuid, numeric, integer, integer, text, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.matchlatch_ai_reconcile_usage(uuid, numeric, integer, integer, text, boolean) TO service_role;
