@@ -28,7 +28,7 @@ function applyOutfitBudgetCeiling(intent,outfitBudget){
 }
 export async function POST(request){
  let usageId=null,usage={input_tokens:0,output_tokens:0},meterAttempted=false,usageKnown=false;
- const meter=async(outcome)=>{if(usageId&&!meterAttempted){meterAttempted=true;await rpc('matchlatch_ai_meter',{p_id:usageId,p_input:usage.input_tokens,p_output:usage.output_tokens,p_outcome:usageKnown?outcome:'failed_usage_unknown'},{retries:0});}};
+ const meter=async(outcome)=>{if(usageId&&!meterAttempted){meterAttempted=true;const res=await rpc('matchlatch_ai_meter',{p_id:usageId,p_input:usage.input_tokens,p_output:usage.output_tokens,p_outcome:usageKnown?outcome:'failed_usage_unknown'},{retries:0});const row=Array.isArray(res)?res[0]:res;if(row&&typeof row==='object'&&row.settled===false)throw Error('AI usage settlement rejected');}};
  const recordUsage=value=>{usage.input_tokens+=value.input_tokens;usage.output_tokens+=value.output_tokens;usageKnown=true;};
  try{
   if(process.env.VERCEL_ENV!=='preview')return json({error:'Styling is available in Preview only.'},503);
@@ -163,10 +163,16 @@ export async function POST(request){
   const aiSkipped=input.ai===true?(!candidates.length?'no_eligible_catalog':shopifyFirst&&!userInputOnly?'shopify_ai_processing_not_authorized':null):null;
   if(input.ai===true&&candidates.length&&(!shopifyFirst||userInputOnly)){
    if(!process.env.MATCHLATCH_PREVIEW_OPENAI_API_KEY)return json({error:'AI is unavailable in Preview. Use catalog search while credentials are configured.'},503);
-   const quota=await rpc('matchlatch_ai_reserve',{p_user:account.user.id},{retries:0,signal:request.signal});if(quota?.allowed!==true)return json({error:'Today’s styling limit is reached. Catalog search remains available.'},429);
-   if(typeof quota.usage_id!=='string'||!quota.usage_id.trim())return json({error:'AI usage reservation could not be confirmed. Use catalog search.'},503);
+   const quota=await rpc('matchlatch_ai_reserve',{p_user:account.user.id},{retries:0,signal:request.signal});
+   if(quota?.allowed===false)return json({error:'Today’s styling limit is reached. Catalog search remains available.'},429);
+   if(quota?.allowed!==true||typeof quota.usage_id!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(quota.usage_id))return json({error:'AI usage reservation could not be confirmed. Use catalog search.',code:'AI_ACCOUNTING_INVALID'},503);
    usageId=quota.usage_id;
-   if(quota.alert){
+   if(typeof quota.alert!=='boolean'){
+    usageKnown=true;
+    await meter('invalid_reserve_contract');
+    return json({error:'AI usage reservation could not be confirmed. Use catalog search.',code:'AI_ACCOUNTING_INVALID'},503);
+   }
+   if(quota.alert!==false){
     console.warn('Development AI budget alert: reserved usage reached $3 — halting new paid AI calls for reconciliation');
     usageKnown=true;
     await meter('halted_budget_alert');

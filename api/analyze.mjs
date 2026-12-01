@@ -172,12 +172,20 @@ export async function POST(request) {
     return json({ error: "AI usage metering is unavailable. Photo analysis was not started." }, 503);
   }
   const reservation = Array.isArray(reserve) ? reserve[0] : reserve;
-  if (!reservation?.allowed || !reservation?.usage_id) {
+  if (reservation?.allowed === false) {
     return json({
       error: "AI_USAGE_LIMITED",
       reason: reservation?.reason || "AI usage limit reached.",
       message: "Photo analysis is currently limited by the preview usage budget."
     }, 429);
+  }
+  const validUsageId = typeof reservation?.usage_id === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(reservation.usage_id);
+  if (reservation?.allowed !== true || !validUsageId) {
+    return json({
+      error: "AI_ACCOUNTING_INVALID",
+      message: "AI usage reservation could not be confirmed. Photo analysis was not started."
+    }, 503);
   }
 
   const settle = async (outcome, inputTokens = 0, outputTokens = 0) => {
@@ -196,7 +204,14 @@ export async function POST(request) {
       return false;
     }
   };
-  if (reservation.alert) {
+  if (typeof reservation.alert !== "boolean") {
+    await settle("invalid_reserve_contract", 0, 0);
+    return json({
+      error: "AI_ACCOUNTING_INVALID",
+      message: "AI usage reservation alert state could not be confirmed. Photo analysis was not started."
+    }, 503);
+  }
+  if (reservation.alert !== false) {
     console.warn("Development AI budget alert: reserved usage reached $3 — halting photo analysis for reconciliation");
     await settle("halted_budget_alert", 0, 0);
     return json({
@@ -217,6 +232,7 @@ export async function POST(request) {
       },
       body: JSON.stringify({
         model: activeModel || MODEL,
+        reasoning: { effort: "none" },
         store: false,
         input: [{
           role: "user",

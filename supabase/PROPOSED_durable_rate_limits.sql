@@ -27,8 +27,8 @@ SET search_path = ''
 AS $$
 DECLARE
   v_now timestamptz := pg_catalog.now();
-  v_window_sec integer := pg_catalog.greatest(1, pg_catalog.least(COALESCE(p_window_seconds, 60), 86400));
-  v_limit integer := pg_catalog.greatest(1, pg_catalog.least(COALESCE(p_limit, 60), 100000));
+  v_window_sec integer := GREATEST(1, LEAST(COALESCE(p_window_seconds, 60), 86400));
+  v_limit integer := GREATEST(1, LEAST(COALESCE(p_limit, 60), 100000));
   v_window_start timestamptz;
   v_count integer;
   v_allowed boolean;
@@ -56,7 +56,7 @@ BEGIN
   RETURNING window_start, request_count INTO v_window_start, v_count;
 
   v_allowed := v_count <= v_limit;
-  v_retry_after := pg_catalog.greatest(
+  v_retry_after := GREATEST(
     1,
     pg_catalog.ceil(EXTRACT(EPOCH FROM (v_window_start + pg_catalog.make_interval(secs => v_window_sec) - v_now)))::integer
   );
