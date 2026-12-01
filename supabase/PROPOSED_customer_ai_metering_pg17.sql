@@ -101,3 +101,59 @@ $$;
 
 REVOKE ALL ON FUNCTION public.matchlatch_ai_meter(uuid, integer, integer, text) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.matchlatch_ai_meter(uuid, integer, integer, text) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.matchlatch_ai_reconcile_usage(
+  p_id uuid,
+  p_actual_usd numeric,
+  p_input integer DEFAULT NULL,
+  p_output integer DEFAULT NULL,
+  p_note text DEFAULT 'reconciled'
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = ''
+AS $$
+DECLARE
+  v_outcome text;
+  v_prev_usd numeric;
+  v_new_usd numeric;
+  v_note text := COALESCE(NULLIF(pg_catalog.btrim(pg_catalog.left(COALESCE(p_note, ''), 30)), ''), 'reconciled');
+BEGIN
+  IF p_id IS NULL OR p_actual_usd IS NULL OR p_actual_usd < 0 OR p_actual_usd > 5 THEN
+    RETURN pg_catalog.jsonb_build_object('reconciled', false, 'reason', 'invalid_arguments');
+  END IF;
+  PERFORM pg_catalog.pg_advisory_xact_lock(9118944);
+  SELECT outcome, COALESCE(actual_usd, 0)
+    INTO v_outcome, v_prev_usd
+    FROM public.matchlatch_ai_usage
+   WHERE id = p_id
+     FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN pg_catalog.jsonb_build_object('reconciled', false, 'reason', 'not_found');
+  END IF;
+  IF v_outcome NOT IN (
+    'reserved',
+    'failed',
+    'failed_usage_unknown',
+    'request_failed',
+    'parse_failed',
+    'empty_output',
+    'invalid_schema',
+    'unmetered_usage_retained'
+  ) THEN
+    RETURN pg_catalog.jsonb_build_object('reconciled', false, 'reason', 'outcome_not_reconcilable', 'outcome', v_outcome);
+  END IF;
+  v_new_usd := GREATEST(v_prev_usd, p_actual_usd);
+  UPDATE public.matchlatch_ai_usage
+     SET input_tokens = CASE WHEN p_input IS NOT NULL THEN GREATEST(input_tokens, p_input) ELSE input_tokens END,
+         output_tokens = CASE WHEN p_output IS NOT NULL THEN GREATEST(output_tokens, p_output) ELSE output_tokens END,
+         actual_usd = v_new_usd,
+         outcome = CASE WHEN v_note = 'reserved' THEN 'reconciled' ELSE v_note END
+   WHERE id = p_id;
+  RETURN pg_catalog.jsonb_build_object('reconciled', true, 'previous_usd', v_prev_usd, 'actual_usd', v_new_usd);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.matchlatch_ai_reconcile_usage(uuid, numeric, integer, integer, text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.matchlatch_ai_reconcile_usage(uuid, numeric, integer, integer, text) TO service_role;

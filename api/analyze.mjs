@@ -165,6 +165,10 @@ export async function POST(request) {
     "Use concise labels, style notes, descriptions and shopping search phrases."
   ].join("\n");
 
+  if (Buffer.byteLength(prompt, "utf8") > 12000) {
+    return json({ error: "Styling prompt exceeds approved budget." }, 400);
+  }
+
   let reserve;
   try {
     reserve = await rpc("matchlatch_ai_reserve", { p_user: account.user.id }, { retries: 0, signal: request.signal });
@@ -197,8 +201,7 @@ export async function POST(request) {
         p_outcome: outcome
       }, { retries: 0 });
       const row = Array.isArray(res) ? res[0] : res;
-      if (row && typeof row === "object" && row.settled === false) return false;
-      return true;
+      return Boolean(row && typeof row === "object" && row.settled === true);
     } catch {
       console.error("MATCHLATCH AI usage settlement failed");
       return false;
