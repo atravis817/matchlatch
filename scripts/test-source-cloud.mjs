@@ -216,7 +216,7 @@ test('scoped authorized restoration heals default-denied local cache while prese
  const collidingIdSanitized=model.sanitizeState({looks:[restoredRemote,restoredRemote]},{looks:[defaultDeniedLocal]});
  assert.equal(collidingIdSanitized.looks[0].pieces[0].sourceState.redacted,true);
  // 5. Deliberate authorized restoration heals default-denied local cache across cloud pull with zero redaction writebacks.
- const activeRestoration={...restoration,expiresAt:'2026-11-20T20:00:00Z'};
+ const activeRestoration={...restoration,expiresAt:'2027-01-01T00:00:00Z'};
  const activeRestoredRemote=makeLook('look-restore',{},{sourceState:{status:'available',rights:'retained',redacted:false,restoration:activeRestoration}});
  const cache=new Map([['matchlatch-cloud-cache-v1-owner-1',JSON.stringify({state:{looks:[defaultDeniedLocal]},pending:[]})]]),writes=[];
  let shown,sync;

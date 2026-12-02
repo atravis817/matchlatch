@@ -1,7 +1,8 @@
 import {allowRequest} from '../lib/request-limits.mjs';
 import {json,session,staffAccess,retrieveCatalog,clean,SLOTS} from '../lib/catalog-server.mjs';
 import {intentFromText,rankCandidates,catalogEmptyMessage} from '../lib/styling-engine.mjs';
-import {internalShopifySearch} from '../lib/shopify-internal-catalog.mjs';
+import {paidAIUnavailable} from '../lib/ai-accounting-gate.mjs';
+import {internalShopifySearch,shopifyCatalogUnavailablePayload} from '../lib/shopify-internal-catalog.mjs';
 import {colorEvidence} from '../lib/fashion-taxonomy.mjs';
 function exactFilters(params){
  const filters={};
@@ -20,15 +21,31 @@ export async function GET(request){
  try{
   const u=new URL(request.url);const account=await session(request);
   if(process.env.VERCEL_ENV==='preview'&&process.env.MATCHLATCH_SHOPIFY_FIRST_PHASE==='true'){
+   const aiHold=paidAIUnavailable();
    if(u.searchParams.get('mode')==='capabilities'){
-    let available=false;try{available=(await internalShopifySearch({slot:'all',purpose:'recommendation'})).items.length>0;}catch{}
-    const userInputAIConfigured=Boolean(process.env.MATCHLATCH_PREVIEW_OPENAI_API_KEY);
-    return json({userInputAIConfigured,userInputAIConnectionVerified:false,userInputAIScope:'user_input_only',photo:false,fit:false,delivery:false,staff:false,aiReady:false,aiConfigured:false,aiConnectionVerified:false,catalogAvailable:available,catalogStatus:available?'available':'unconfigured_or_empty',studioDemoAvailable:true,studioLiveDiscovery:false,source:'shopify_internal',aiProcessing:false});
+    let available=false,freshness=null,catalogStatus='unconfigured_or_empty';
+    try{
+     const page=await internalShopifySearch({slot:'all',purpose:'recommendation'});
+     freshness=page.freshness||null;
+     available=page.items.length>0;
+     catalogStatus=available?'available':(page.scanStalled||freshness?.scanStalled?'stalled_incomplete':page.nextOffset!==null?'partial_unexhausted':freshness?.status==='stale'?'stale':freshness?.status==='genuine_no_match'?'genuine_no_match':'unconfigured_or_empty');
+    }catch{
+     freshness=shopifyCatalogUnavailablePayload().freshness;
+     catalogStatus='service_unavailable';
+    }
+    const userInputAIConfigured=Boolean(process.env.MATCHLATCH_PREVIEW_OPENAI_API_KEY)&&!aiHold;
+    return json({userInputAIConfigured,userInputAIConnectionVerified:false,userInputAIScope:'user_input_only',aiHoldCode:aiHold?.code||null,aiAccountingCleared:!aiHold,photo:false,fit:false,delivery:false,staff:false,aiReady:false,aiConfigured:false,aiConnectionVerified:false,catalogAvailable:available,catalogStatus,freshness,studioDemoAvailable:true,studioLiveDiscovery:false,source:'shopify_internal',aiProcessing:false});
    }
    if(u.searchParams.get('private')==='1')return json({error:'Private Shopify products are available only in owner review.'},403);
    const filters=exactFilters(u.searchParams);if(!filters)return json({error:'Choose one supported solid color and a valid exact sizing-system label.'},400);
-   const result=await internalShopifySearch({query:u.searchParams.get('q')||'',slot:u.searchParams.get('slot')||'all',max:Number(u.searchParams.get('max')||10000),size:u.searchParams.get('size')||'',...filters,brand:u.searchParams.get('brand')||'',sort:u.searchParams.get('sort')||'',needBy:u.searchParams.get('needBy')||'',offset:Number(u.searchParams.get('offset')||0)});
-   return json({...result,hasMore:result.nextOffset!==null});
+   const query=u.searchParams.get('q')||'',slot=u.searchParams.get('slot')||'all',max=Number(u.searchParams.get('max')||10000),size=u.searchParams.get('size')||'';
+   try{
+    const result=await internalShopifySearch({query,slot,max,size,...filters,brand:u.searchParams.get('brand')||'',sort:u.searchParams.get('sort')||'',needBy:u.searchParams.get('needBy')||'',offset:Number(u.searchParams.get('offset')||0)});
+    return json({...result,hasMore:result.nextOffset!==null&&!result.scanStalled&&!result.malformedResponse});
+   }catch(e){
+    if(['invalid_catalog_search','invalid_search_query'].includes(e?.message))return json({error:'Choose valid catalog filters, a supported category, and a budget from $1 to $10,000.'},400);
+    return json(shopifyCatalogUnavailablePayload({query,slot,max:Number.isFinite(max)?max:10000,size,malformedResponse:e?.message==='malformed_catalog_response',errorCode:e?.message==='malformed_catalog_response'?'malformed_catalog_response':'catalog_unavailable'}),503);
+   }
   }
   const filters=exactFilters(u.searchParams);
   if(!filters||filters.color||filters.sizeSystem)return json({error:'Explicit color and sizing-system filters are unsupported by this feed catalog route.'},400);

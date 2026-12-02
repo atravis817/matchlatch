@@ -32,10 +32,10 @@
  const APPROVED_OWNED_SAMPLE=Object.freeze({
   provider:'shopify_storefront',
   merchantId:'pfcdgt-is.myshopify.com',
-  evidenceRefs:Object.freeze(['WO-ML-018A-SAMPLE1-APPROVAL-20261018','FOUNDER-CTO-PREVIEW-ACCEPTANCE-2026-10-20','FOUNDER-CTO-PHASE5A-MULTISLOT-2026-10-20']),
+  evidenceRefs:Object.freeze(['WO-ML-018A-SAMPLE1-APPROVAL-20261018','FOUNDER-CTO-PREVIEW-ACCEPTANCE-2026-10-20','FOUNDER-CTO-PHASE5A-MULTISLOT-2026-10-20','OWNER-REAPPROVAL-2026-12-02-SYNC-b1ff78cd']),
   restorationRef:'WO-ML-018A-SAVED-LOOK-RESTORE-20261020',
-  allowedExpiresAt:Object.freeze(['2026-10-21T20:00:00Z','2026-11-20T20:00:00Z']),
-  expiresAt:Date.parse('2026-11-20T20:00:00Z'),
+  allowedExpiresAt:Object.freeze(['2026-10-21T20:00:00Z','2026-11-20T20:00:00Z','2027-01-01T00:00:00Z']),
+  expiresAt:Date.parse('2027-01-01T00:00:00Z'),
   products:Object.freeze({
    'gid://shopify/Product/15499321999554':Object.freeze({
     title:'BASALT S/N Jersey 3/4 Sleeve Crop Top Tee',
