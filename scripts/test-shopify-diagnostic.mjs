@@ -2,6 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {POST} from '../api/admin-summary.mjs';
 import {PRODUCT_ID,VARIANT_ID,QUERY,sanitizedGraphqlErrors} from '../lib/shopify-diagnostic.mjs';
+import {installSyntheticTestBindingHookOnce,sha256Hex} from '../lib/customer-target-selector.mjs';
+const syntheticBinding={bindingId:'synthetic-shopify-diagnostic-binding-v1',environment:'preview',projectRef:'example',supabaseUrl:'https://example.supabase.co',publishableKeySha256:sha256Hex('sb_publishable_mock'),allowedPurposes:['customer_public']};
+installSyntheticTestBindingHookOnce({getActiveBinding:()=>syntheticBinding,isBrandedSyntheticBinding:binding=>binding===syntheticBinding});
+delete process.env.VERCEL;
 const owner='11111111-1111-4111-8111-111111111111';
 const fixture=()=>({data:{product:{id:PRODUCT_ID,title:'Fixture crop top',vendor:'Love to Kleep',productType:'Tee',onlineStoreUrl:'https://pfcdgt-is.myshopify.com/products/fixture',variants:{nodes:[{id:VARIANT_ID,title:'S',price:{amount:'40.00',currencyCode:'USD'},selectedOptions:[{name:'Size',value:'S'}],availableForSale:true,currentlyNotInStock:false,quantityAvailable:4,image:{url:'https://cdn.shopify.com/fixture.jpg',altText:'Fixture'}}],pageInfo:{hasNextPage:false,endCursor:null}}}}});
 test('owner diagnostic fails closed and normalizes only sanitized fixed-product evidence',async()=>{
@@ -9,7 +13,7 @@ test('owner diagnostic fails closed and normalizes only sanitized fixed-product 
  try{
   Object.assign(process.env,{VERCEL_ENV:'preview',MATCHLATCH_ADMIN_USER_ID:owner,MATCHLATCH_SUPABASE_URL:'https://example.supabase.co',MATCHLATCH_SUPABASE_PUBLISHABLE_KEY:'sb_publishable_mock',SHOPIFY_STORE_DOMAIN:'pfcdgt-is.myshopify.com',SHOPIFY_STOREFRONT_API_VERSION:'2026-10',SHOPIFY_STOREFRONT_PRIVATE_TOKEN:'FIXTURE_SECRET_DO_NOT_RETURN'});
   globalThis.fetch=async(url,options)=>{if(url.endsWith('/auth/v1/user'))return new Response(JSON.stringify(user));calls++;assert.equal(url,'https://pfcdgt-is.myshopify.com/api/2026-10/graphql.json');assert.equal(options.headers['Shopify-Storefront-Private-Token'],'FIXTURE_SECRET_DO_NOT_RETURN');assert.equal(options.cache,'no-store');assert.equal(options.redirect,'error');assert.ok(options.signal);const body=JSON.parse(options.body);assert.equal(body.variables.id,PRODUCT_ID);assert.ok(!body.query.includes('mutation'));return reply();};
-  const request=(auth=true,origin='https://example.test')=>new Request('https://example.test/api/admin-summary?action=shopify-diagnostic',{method:'POST',headers:{origin,'x-forwarded-for':'fixture-'+ip++,...(auth?{authorization:'Bearer '+'a'.repeat(60)}:{})}});
+  const request=(auth=true,origin='https://example.test')=>{const n=ip++;return new Request('https://example.test/api/admin-summary?action=shopify-diagnostic',{method:'POST',headers:{origin,'x-forwarded-for':'fixture-'+n,'x-vercel-forwarded-for':'192.0.2.'+(70+n%100),...(auth?{authorization:'Bearer '+'a'.repeat(60)}:{})}});};
   process.env.VERCEL_ENV='production';assert.equal((await POST(request())).status,404);process.env.VERCEL_ENV='preview';
   assert.equal((await POST(request(false))).status,403);user.id='22222222-2222-4222-8222-222222222222';assert.equal((await POST(request())).status,403);user.id=owner;user.email_confirmed_at=null;assert.equal((await POST(request())).status,403);user.email_confirmed_at='2026-01-01';assert.equal((await POST(request(true,'https://evil.test'))).status,403);assert.equal(calls,0);
   delete process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN;assert.equal((await POST(request())).status,503);assert.equal(calls,0);process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN='FIXTURE_SECRET_DO_NOT_RETURN';

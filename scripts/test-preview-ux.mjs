@@ -4,20 +4,25 @@ import {readFileSync} from 'node:fs';
 import {GET as catalog} from '../api/catalog.mjs';
 import {GET as admin} from '../api/admin-summary.mjs';
 import {mapCatalog} from '../lib/catalog-server.mjs';
+import {installSyntheticTestBindingHookOnce,sha256Hex} from '../lib/customer-target-selector.mjs';
+const syntheticBinding={bindingId:'synthetic-preview-ux-binding-v1',environment:'preview',projectRef:'fixture',supabaseUrl:'https://fixture.supabase.co',publishableKeySha256:sha256Hex('sb_publishable_fixture'),allowedPurposes:['customer_public']};
+installSyntheticTestBindingHookOnce({getActiveBinding:()=>syntheticBinding,isBrandedSyntheticBinding:binding=>binding===syntheticBinding});
+delete process.env.VERCEL;
 const owner='00000000-0000-4000-8000-000000000001';
-test('catalog capability distinguishes configured AI from verified connection and eligible coverage',async()=>{
+test('Preview catalog capability fails closed for Awin feed retrieval and reports no public catalog data',async()=>{
  const env={...process.env},f=globalThis.fetch;Object.assign(process.env,{VERCEL_ENV:'preview',MATCHLATCH_SUPABASE_URL:'https://fixture.supabase.co',MATCHLATCH_SUPABASE_PUBLISHABLE_KEY:'sb_publishable_fixture',MATCHLATCH_PREVIEW_OPENAI_API_KEY:'fixture-never-used'});
  try{let calls=0;globalThis.fetch=async(url,opts)=>{calls++;assert.ok(String(url).includes('is_public=eq.true'));assert.ok(!JSON.stringify(opts).includes('fixture-never-used'));return Response.json([]);};
- const r=await catalog(new Request('https://fixture.test/api/catalog?mode=capabilities'));assert.equal(r.status,200);assert.deepEqual(await r.json(),{staff:false,aiReady:true,aiConfigured:true,aiConnectionVerified:false,catalogAvailable:false,catalogStatus:'empty',studioDemoAvailable:true,studioLiveDiscovery:false});assert.equal(calls,1);
- const deadline=await catalog(new Request('https://fixture.test/api/catalog?needBy=2026-10-17'));assert.deepEqual((await deadline.json()).items,[]);assert.equal(calls,1);
- globalThis.fetch=async()=>{throw Error('Catalog unavailable');};assert.equal((await catalog(new Request('https://fixture.test/api/catalog?mode=capabilities'))).status,503);
+ // Intentional fail-closed contract: retrieveCatalog rejects Awin feed catalog reads outside Production, so the capability route returns 503 without reading any catalog data or exposing the preview AI key.
+ const r=await catalog(new Request('https://fixture.test/api/catalog?mode=capabilities',{headers:{'x-vercel-forwarded-for':'192.0.2.30'}}));assert.equal(r.status,503);assert.deepEqual(await r.json(),{error:'Catalog search is temporarily unavailable.'});assert.equal(calls,0);
+ const deadline=await catalog(new Request('https://fixture.test/api/catalog?needBy=2026-10-17',{headers:{'x-vercel-forwarded-for':'192.0.2.31'}}));assert.deepEqual((await deadline.json()).items,[]);assert.equal(calls,0);
+ globalThis.fetch=async()=>{throw Error('Catalog unavailable');};assert.equal((await catalog(new Request('https://fixture.test/api/catalog?mode=capabilities',{headers:{'x-vercel-forwarded-for':'192.0.2.32'}}))).status,503);
  }finally{process.env=env;globalThis.fetch=f;}
 });
 test('private fictional fixtures require existing verified owner UUID; guests and customers cannot retrieve them',async()=>{
  const env={...process.env},f=globalThis.fetch;Object.assign(process.env,{VERCEL_ENV:'preview',MATCHLATCH_ADMIN_USER_ID:owner,MATCHLATCH_SUPABASE_URL:'https://fixture.supabase.co',MATCHLATCH_SUPABASE_PUBLISHABLE_KEY:'sb_publishable_fixture',SUPABASE_SERVICE_ROLE_KEY:'fixture-must-not-use'});
  try{let user={id:owner,email_confirmed_at:'2026-10-11'},calls=0;globalThis.fetch=async(url,opts)=>{calls++;assert.ok(String(url).endsWith('/auth/v1/user'));assert.ok(!JSON.stringify(opts).includes('fixture-must-not-use'));return Response.json(user);};
- const req=()=>new Request('https://fixture.test/api/admin-summary?fixtures=1',{headers:{authorization:'Bearer '+'a'.repeat(60)}});
- assert.equal((await admin(new Request('https://fixture.test/api/admin-summary?fixtures=1'))).status,403);assert.equal(calls,0);
+ const req=()=>new Request('https://fixture.test/api/admin-summary?fixtures=1',{headers:{authorization:'Bearer '+'a'.repeat(60),'x-vercel-forwarded-for':'192.0.2.33'}});
+ assert.equal((await admin(new Request('https://fixture.test/api/admin-summary?fixtures=1',{headers:{'x-vercel-forwarded-for':'192.0.2.34'}}))).status,403);assert.equal(calls,0);
  user={id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',email:'synthetic-owner@example.invalid',email_confirmed_at:'2026-10-11'};assert.equal((await admin(req())).status,403);
  user={id:owner,email_confirmed_at:null};assert.equal((await admin(req())).status,403);
  user={id:owner,email_confirmed_at:'2026-10-11'};const good=await admin(req());assert.equal(good.status,200);const d=await good.json();assert.equal(d.fixture,true);assert.match(d.label,/fictional/);assert.equal(d.items.length,2);assert.ok(d.items.every(p=>p.fixture===true&&!p.url&&!p.productId));

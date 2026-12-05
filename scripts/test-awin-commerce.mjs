@@ -4,6 +4,10 @@ import {affiliateConfig,merchantDestination,domainMatches,activeJoined,validateT
 import {GET as savings,POST as link} from '../api/savings.mjs';
 import {GET as admin} from '../api/admin-summary.mjs';
 import {deduplicateMerchantVariants} from '../lib/merchant-offer-identity.mjs';
+import {installSyntheticTestBindingHookOnce,sha256Hex} from '../lib/customer-target-selector.mjs';
+const syntheticBinding={bindingId:'synthetic-awin-commerce-binding-v1',environment:'preview',projectRef:'fixture',supabaseUrl:'https://fixture.supabase.co',publishableKeySha256:sha256Hex('sb_publishable_fixture'),allowedPurposes:['customer_public']};
+installSyntheticTestBindingHookOnce({getActiveBinding:()=>syntheticBinding,isBrandedSyntheticBinding:binding=>binding===syntheticBinding});
+delete process.env.VERCEL;
 const config={publisher:'3118944',token:'FICTIONAL_SECRET'},programme={id:123,name:'Fictional Retailer',status:'Active',currencyCode:'USD',primaryRegion:{countryCode:'US'},validDomains:[{domain:'shop.example'},{domain:'*.shop.example'}],linkStatus:'online'},destination='https://shop.example/products/shirt?variant=small';
 const tracking=d=>'https://www.awin1.com/cread.php?awinmid=123&awinaffid=3118944&ued='+encodeURIComponent(d);
 const details={programmeInfo:{...programme,membershipStatus:'Joined',deeplinkEnabled:true}};
@@ -47,7 +51,7 @@ test('aggregate performance preserves missing values, commissions by status, dat
 test('Preview POST rejects unsafe/unsolicited requests and retains ordinary handoff when configuration is missing',async()=>{
  const saved={...process.env},f=globalThis.fetch;let calls=0;
  try{process.env.VERCEL_ENV='preview';delete process.env.AWIN_API_TOKEN;globalThis.fetch=async()=>{calls++;throw Error('Network forbidden');};
- const req=(body={},origin='https://fixture.test')=>new Request('https://fixture.test/api/savings',{method:'POST',headers:{origin,'content-type':'application/json','x-forwarded-for':Math.random().toString()},body:JSON.stringify(body)});
+ const req=(body={},origin='https://fixture.test')=>new Request('https://fixture.test/api/savings',{method:'POST',headers:{origin,'content-type':'application/json','x-forwarded-for':Math.random().toString(),'x-vercel-forwarded-for':'192.0.2.50'},body:JSON.stringify(body)});
  assert.equal((await link(req({destination,intent:'retailer_handoff',affiliateConsent:true},'https://evil.test'))).status,403);
  assert.equal((await link(req({destination:'https://shop.example/?token=secret'}))).status,400);
  const r=await link(req({destination,intent:'retailer_handoff',affiliateConsent:true}));assert.equal(r.headers.get('cache-control'),'no-store');assert.equal((await r.json()).retailerUrl,destination);assert.equal(calls,0);process.env.VERCEL_ENV='production';assert.equal((await link(req())).status,404);
@@ -66,7 +70,7 @@ test('Awin owner reporting denies guest/non-owner/Production before reading perf
  const saved={...process.env},f=globalThis.fetch,owner='11111111-1111-4111-8111-111111111111';let calls=0,user={id:owner,email_confirmed_at:'2026-10-13'};
  try{Object.assign(process.env,{VERCEL_ENV:'preview',MATCHLATCH_ADMIN_USER_ID:owner,MATCHLATCH_SUPABASE_URL:'https://fixture.supabase.co',MATCHLATCH_SUPABASE_PUBLISHABLE_KEY:'sb_publishable_fixture'});delete process.env.AWIN_API_TOKEN;
  globalThis.fetch=async url=>{if(String(url).endsWith('/auth/v1/user'))return Response.json(user);calls++;throw Error('Forbidden data call');};
- const req=(auth=true)=>new Request('https://fixture.test/api/admin-summary?action=awin-report',{headers:auth?{authorization:'Bearer '+'a'.repeat(60),'x-forwarded-for':Math.random().toString()}:{}});
+ const req=(auth=true)=>new Request('https://fixture.test/api/admin-summary?action=awin-report',{headers:{...(auth?{authorization:'Bearer '+'a'.repeat(60)}:{}),'x-vercel-forwarded-for':'192.0.2.51'}});
  assert.equal((await admin(req(false))).status,403);user.id='22222222-2222-4222-8222-222222222222';assert.equal((await admin(req())).status,403);user.id=owner;assert.equal((await(await admin(req())).json()).status,'not_configured');process.env.VERCEL_ENV='production';assert.equal((await admin(req())).status,404);assert.equal(calls,0);
  }finally{process.env=saved;globalThis.fetch=f;}
 });
@@ -80,7 +84,7 @@ test('configured Preview link endpoint returns validated official URL and saniti
  const saved={...process.env},f=globalThis.fetch;let reject=false,generated=0;
  try{Object.assign(process.env,{VERCEL_ENV:'preview',AWIN_API_TOKEN:'FIXTURE_TOKEN',AWIN_PUBLISHER_ID:'3118944',MATCHLATCH_AWIN_HANDOFF_ENABLED:'true'});
  globalThis.fetch=async(url,options)=>{assert.equal(options.headers.Authorization,'Bearer FIXTURE_TOKEN');if(url.includes('programmes?'))return Response.json([programme]);if(url.includes('programmedetails?'))return Response.json(details);generated++;return reject?new Response('PRIVATE_PROVIDER_TOKEN',{status:403}):Response.json({url:tracking(destination)});};
- const req=()=>new Request('https://fixture.test/api/savings',{method:'POST',headers:{origin:'https://fixture.test','content-type':'application/json','x-forwarded-for':Math.random().toString()},body:JSON.stringify({destination,intent:'retailer_handoff',affiliateConsent:true})});
+ const req=()=>new Request('https://fixture.test/api/savings',{method:'POST',headers:{origin:'https://fixture.test','content-type':'application/json','x-forwarded-for':Math.random().toString(),'x-vercel-forwarded-for':'192.0.2.52'},body:JSON.stringify({destination,intent:'retailer_handoff',affiliateConsent:true})});
  const ok=await(await link(req())).json();assert.equal(ok.affiliate,true);assert.equal(ok.trackingUrl,tracking(destination));assert.ok(!JSON.stringify(ok).includes('FIXTURE_TOKEN'));reject=true;const fallback=await(await link(req())).json();assert.equal(fallback.affiliate,false);assert.equal(fallback.retailerUrl,destination);assert.ok(!JSON.stringify(fallback).includes('PRIVATE'));assert.equal(generated,2);
  }finally{process.env=saved;globalThis.fetch=f;}
 });

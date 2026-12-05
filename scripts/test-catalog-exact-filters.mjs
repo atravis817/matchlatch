@@ -16,24 +16,27 @@ const {GET}=await load('api/catalog.mjs');
 let calls=[],rows=[];
 const oldFetch=globalThis.fetch;
 globalThis.fetch=async(url,options={})=>{
- calls.push({url:String(url),method:options.method||'GET'});
- if(String(url)==='https://synthetic-auth.supabase.co/auth/v1/user')return Response.json({id:'synthetic-owner',is_anonymous:false});
- if(String(url).startsWith('https://synthetic-auth.supabase.co/rest/v1/matchlatch_records?'))return Response.json([]);
- if(String(url).startsWith('https://lqxeizvrdxuhzvipmlkl.supabase.co/rest/v1/matchlatch_shopify_products?'))return Response.json(rows);
- throw Error('UNEXPECTED_EGRESS:'+String(url));
+ const value=String(url);
+ const isShopifyProductPage=value.startsWith('https://lqxeizvrdxuhzvipmlkl.supabase.co/rest/v1/matchlatch_shopify_products?')&&!value.includes('&limit=1');
+ const isSyncMetadata=value.startsWith('https://lqxeizvrdxuhzvipmlkl.supabase.co/rest/v1/matchlatch_shopify_sync_state?')||(value.startsWith('https://lqxeizvrdxuhzvipmlkl.supabase.co/rest/v1/matchlatch_shopify_products?')&&value.includes('&limit=1'));
+ if(!isSyncMetadata)calls.push({url:value,method:options.method||'GET'});
+ if(value==='https://synthetic-auth.supabase.co/auth/v1/user')return Response.json({id:'synthetic-owner',is_anonymous:false});
+ if(value.startsWith('https://synthetic-auth.supabase.co/rest/v1/matchlatch_records?'))return Response.json([]);
+ if(isShopifyProductPage||isSyncMetadata)return Response.json(isShopifyProductPage?rows:[]);
+ throw Error('UNEXPECTED_EGRESS:'+value);
 };
 function row(recommendationAuthorized=true){
  const p=product();p.variants.nodes[0].selectedOptions.push({name:'Size system',value:'US'});
  const r=normalizeProduct(p,{observedAt:new Date().toISOString()})[0];
  r.is_public=true;r.approval={sourceAuthorized:true,displayAuthorized:true,recommendationAuthorized,imageRights:true,supplierVerified:true,channelVerified:true,usShippingVerified:true,supplierId:'synthetic',channelId:'synthetic',evidenceRef:'synthetic-only',expiresAt:'2030-01-01',materialHash:r.material_hash,vendor:r.brand,productIds:[r.product_id]};return r;
 }
-const get=q=>GET(new Request('https://preview.invalid/api/catalog?'+q));
+const get=q=>GET(new Request('https://preview.invalid/api/catalog?'+q,{headers:{'x-vercel-forwarded-for':'192.0.2.60'}}));
 test('actual GET forwards color and independently enforces each exact filter without fallback',async()=>{
  const r=row();rows=[r];
  for(const query of ['color=Red','sizeSystem=EU','color=Red&sizeSystem=EU']){
   calls=[];const response=await get('slot=shirt&'+query);assert.equal(response.status,200);
   assert.deepEqual((await response.json()).items,[]);assert.equal(calls.length,1,'no unconstrained retry');
-  if(query.includes('color='))assert.equal(new URL(calls[0].url).searchParams.get('color'),'ilike.Red');
+  if(query.includes('color='))assert.equal(new URL(calls[0].url).searchParams.get('color'),'ilike.red');
  }
 });
 test('positive exact color/system/size/budget returns the same source variant without model access',async()=>{
@@ -42,10 +45,10 @@ test('positive exact color/system/size/budget returns the same source variant wi
  assert.equal(response.status,200);const data=await response.json();assert.equal(data.items.length,1);
  assert.equal(data.items[0].variantId,r.data.variantId);assert.equal(data.items[0].merchantId,r.data.merchantId);
  assert.equal(data.items[0].aiProcessingAuthorized,false);assert.equal(calls.length,1);
- const q=new URL(calls[0].url).searchParams;assert.equal(q.get('color'),'ilike.blue');assert.equal(q.get('size'),'ilike.S');assert.equal(q.get('price_usd'),'lte.100');
+ const q=new URL(calls[0].url).searchParams;assert.equal(q.get('color'),'ilike.blue');assert.equal(q.get('size'),'ilike.S');assert.equal(q.get('price_usd'),'lte.100.00');
 });
 test('missing or malformed source sizing stays unknown and does not discard eligible unrelated rows',async()=>{
- const exact=row(),unknown=row();unknown.data.sizeSystem=null;
+ const exact=row(),unknown=row();unknown.data.sizeSystem=null;unknown.variant_id='gid://shopify/ProductVariant/unknown';unknown.data.variantId='gid://shopify/ProductVariant/unknown';
  rows=[unknown,exact];let data=await (await get('slot=shirt&sizeSystem=US')).json();assert.equal(data.items.length,1);
  rows=[unknown];data=await (await get('slot=shirt&sizeSystem=US')).json();assert.deepEqual(data.items,[]);
  data=await (await get('slot=shirt')).json();assert.equal(data.items.length,1);
@@ -80,7 +83,7 @@ test('legacy feed route explicitly rejects nonempty exact filters with no uncons
 test('empty filters preserve existing browse behavior and connector failure never retries unconstrained',async()=>{
  rows=[row()];calls=[];const response=await get('slot=shirt&color=&sizeSystem=');assert.equal(response.status,200);assert.equal((await response.json()).items.length,1);
  const intercepted=globalThis.fetch;let failedReads=0;
- globalThis.fetch=async()=>{failedReads++;return new Response('',{status:503});};
+ globalThis.fetch=async url=>{const value=String(url);if(!value.startsWith('https://lqxeizvrdxuhzvipmlkl.supabase.co/rest/v1/matchlatch_shopify_products?')||value.includes('&limit=1'))return Response.json([]);failedReads++;return new Response('',{status:503});};
  try{const failed=await get('slot=shirt&color=Blue&sizeSystem=US');assert.equal(failed.status,503);assert.equal(failedReads,1);}
  finally{globalThis.fetch=intercepted;}
 });

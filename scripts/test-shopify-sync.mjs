@@ -96,9 +96,9 @@ test('publication requires current evidence, exact material review and recommend
  assert.equal(publicationDecision(row,{...e,recommendationAuthorized:false},Date.now(),'recommendation').eligible,false);
 });
 test('Store and Studio exclude private rows, preserve exact size, bounded pages, checkout and AI gates',async()=>{
- const row=normalized(product())[0],approved={...row,is_public:true,approval:evidence(row)};let path;
- const store={async db(value){path=value;return [approved,{...approved,variant_id:'private',is_public:false}];}};
- const results=await internalShopifySearch({slot:'shirt',query:'',max:100,size:'S',purpose:'recommendation'},{store});assert.equal(results.items.length,1);assert.match(path,/limit=60/);assert.equal(results.items[0].nativeCheckoutEligible,false);assert.equal(results.aiProcessing,false);assert.equal(results.sources.awin.status,'disabled');
+ const row=normalized(product())[0],approved={...row,is_public:true,approval:evidence(row)};const paths=[];
+ const store={async db(value){paths.push(value);return [approved,{...approved,variant_id:'private',is_public:false}];}};
+ const results=await internalShopifySearch({slot:'shirt',query:'',max:100,size:'S',purpose:'recommendation'},{store});assert.equal(results.items.length,1);const productPath=paths.find(value=>value.startsWith('matchlatch_shopify_products?'));assert.ok(productPath);assert.match(productPath,/limit=60/);assert.equal(results.items[0].nativeCheckoutEligible,false);assert.equal(results.aiProcessing,false);assert.equal(results.sources.awin.status,'disabled');
  assert.equal((await internalShopifySearch({slot:'shirt',query:'',max:100,size:'M'},{store})).items.length,0);
  assert.equal((await internalShopifySearch({slot:'shirt',query:'',max:100,needBy:'2026-10-20'},{store})).items.length,0);
 });
