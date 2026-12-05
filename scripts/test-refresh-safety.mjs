@@ -14,22 +14,23 @@ test('bounds reject zero, fractions, excess and invalid values instead of clampi
  for(const n of [0,-1,900,1.1,'no',Infinity])assert.throws(()=>importBound(n,25));
  assert.equal(importBound(undefined,25),25);assert.equal(importBound('899',25),899);
 });
-test('25-row sample uses only v2 RPCs, does not reconcile 874 omitted records, and stays bounded',async()=>{
+test('25-row sample write path stays closed: deferred purpose rejects every v2 RPC with zero calls',async()=>{
  const env={...process.env},fetch=globalThis.fetch,log=console.log,calls=[];
  Object.assign(process.env,{VERCEL_ENV:'preview',MATCHLATCH_CATALOG_WRITES_APPROVED:'true',MATCHLATCH_FEED_FRESHNESS_V2:'true',MATCHLATCH_SUPABASE_URL:'https://fixture.supabase.co',SUPABASE_SERVICE_ROLE_KEY:'fixture-not-secret'});
  try{
-  console.log=()=>{};globalThis.fetch=async(url,options)=>{const name=String(url).split('/').pop(),body=JSON.parse(options.body);calls.push({name,body});if(name==='matchlatch_awin_begin_v2')return Response.json({run_id:'fixture-run',next_batch:0});return Response.json({removed:0});};
+  console.log=()=>{};globalThis.fetch=async(url,options)=>{calls.push(String(url));return Response.json({removed:0});};
   const rows=Array.from({length:25},(_,i)=>({...product,source_variant_id:'fixture-'+i}));
   const feeds=[{advertiser_id:116479,feed_id:'102556',last_imported:'2026-10-11 01:00:00',source_checked_at:'2026-10-11T02:00:00Z'}];
-  await bulkWrite(rows,feeds,{batchSize:10});
-  assert.deepEqual(calls.map(c=>c.name),['matchlatch_awin_begin_v2','matchlatch_awin_batch_v2','matchlatch_awin_batch_v2','matchlatch_awin_batch_v2','matchlatch_awin_finish_v2']);
-  assert.deepEqual(calls.filter(c=>c.body.p_products).map(c=>c.body.p_products.length),[10,10,5]);assert.equal(calls.at(-1).body.p_valid_ids.length,25);
-  assert.ok(calls.filter(c=>c.body.p_products).every(c=>c.body.p_products.every(p=>p.is_public===false&&p.shipping_us_eligible===false)));
-  const before=calls.length;
-  await assert.rejects(bulkWrite(rows,feeds,{reconcile:true}),/reconciliation is disabled/);
-  await assert.rejects(bulkWrite(rows,feeds,{resumeId:'legacy-run'}),/resume is disabled/);
-  await assert.rejects(bulkWrite([...rows,rows[0]],feeds),/Duplicate/);
-  await assert.rejects(bulkWrite(rows,feeds,{signal:AbortSignal.abort()}));assert.equal(calls.length,before);
+  // 84df52d: awin_bulk_import is a deferred purpose; writeApproval() denies it before any
+  // RPC, so begin/batch/finish (and the reconcile/resume/duplicate/abort guards behind the
+  // gate) never reach the database. Coverage note: the v2 batching sequence assertions
+  // (10/10/5 batches, p_valid_ids, private-source flags) are unreachable until the deferred
+  // purpose is enabled; the contract here is zero RPC traffic and an explicit denial code.
+  const denied=e=>e?.code==='DEFERRED_AWIN_PURPOSE_DENIED';
+  for(const options of [{batchSize:10},{reconcile:true},{resumeId:'legacy-run'},{signal:AbortSignal.abort()}])
+   await assert.rejects(()=>bulkWrite(rows,feeds,options),denied,JSON.stringify(options));
+  await assert.rejects(()=>bulkWrite([...rows,rows[0]],feeds),denied,'duplicate identity');
+  assert.equal(calls.length,0);
  }finally{process.env=env;globalThis.fetch=fetch;console.log=log;}
 });
 test('SQL proposal preserves qualification/public flags on conflict, isolates v2 receipts, and has no removal or partner mutations',()=>{

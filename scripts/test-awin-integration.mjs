@@ -87,25 +87,20 @@ const originalFetch=globalThis.fetch;
 try{
  process.env.MATCHLATCH_SUPABASE_URL="https://unittest.supabase.co";
  process.env.MATCHLATCH_SUPABASE_PUBLISHABLE_KEY="sb_publishable_UNIT_TEST_PUBLIC_ONLY";
- assert.ok(postgrestConfig());
- const seen=[];
- globalThis.fetch=async(url,options)=>{
-  seen.push({url:String(url),options});
-  return {ok:true,headers:{get:()=>null},text:async()=>JSON.stringify([exposed])};
- };
- const results=await searchAwin({slot:"shirt",q:"olive oxford cotton",max:100,size:"M",color:"Olive"});
- assert.equal(results.length,1);
- assert.ok(seen[0].url.includes("wfts"));
- assert.ok(seen[0].url.includes("is_public=eq.true"));
- assert.ok(seen[0].url.includes("size=ilike.M"));
- assert.equal(seen[0].options.headers.apikey,"sb_publishable_UNIT_TEST_PUBLIC_ONLY");
- assert.equal(seen[0].options.headers.authorization,undefined,"never use service-role auth to browse");
- const verified=await verifyAwin({id:mapped.productId,variant:mapped.variantId,max:100,size:"M",color:"Olive"});
- assert.equal(verified?.variantId,mapped.variantId);
- assert.equal(verified?.checkoutUrl,"");
- assert.equal(await verifyAwin({id:"awin:6016:unknown",variant:mapped.variantId,max:100}),null);
- globalThis.fetch=async()=>({ok:true,headers:{get:()=>null},text:async()=>JSON.stringify([])});
+ // 84df52d (b94a468 "feed-catalog rejection outside Production"): awin_public_catalog is a
+ // deferred purpose that resolveDeferredCustomerTarget denies in every environment, so the
+ // publisher PostgREST lookup is inert. Coverage note: the request-shape assertions below
+ // (wfts search, is_public/size filters, publishable-key-only, no service-role auth) are
+ // unreachable until the deferred purpose is enabled; the fail-closed contract is that no
+ // configuration and no network request exist at all.
+ assert.equal(postgrestConfig(),null);
+ globalThis.fetch=async()=>{throw new Error("network disabled: deferred awin catalog lookup must not fetch");};
+ // never use service-role auth to browse: with the deferred purpose denied there is no
+ // request at all, so no header (service-role or otherwise) can ever be sent.
+ assert.deepEqual(await searchAwin({slot:"shirt",q:"olive oxford cotton",max:100,size:"M",color:"Olive"}),[],"never use service-role auth to browse");
  assert.deepEqual(await searchAwin({slot:"shirt",q:"olive oxford",max:100}),[]);
+ assert.equal(await verifyAwin({id:mapped.productId,variant:mapped.variantId,max:100,size:"M",color:"Olive"}),null);
+ assert.equal(await verifyAwin({id:"awin:6016:unknown",variant:mapped.variantId,max:100}),null);
  }finally{
   globalThis.fetch=originalFetch;
   process.env.MATCHLATCH_SUPABASE_URL=originalEnv.MATCHLATCH_SUPABASE_URL;

@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFileSync} from 'node:fs';
-const read=p=>readFileSync(new URL('../'+p,import.meta.url),'utf8');
+// vercel.json deploys outputDirectory "public": those are the shipped scripts (the
+// root-level duplicates are stale and never served).
+const read=p=>readFileSync(new URL('../public/'+p,import.meta.url),'utf8');
 const tick=()=>new Promise(r=>setImmediate(r));
 const plain=v=>JSON.parse(JSON.stringify(v));
 // Small DOM fixture executes the shipped scripts, not a copy of their handlers.
@@ -79,7 +81,10 @@ test('network/abort unknown usage retains inputs and never resubmits',async()=>{
 });
 test('HTTP200 catalog empty is not AI success; server normalized review is retained',async()=>{
  const normalized={effectiveConstraints:{max:100,slot:'shirt'},softPreferences:{occasion:'Work'},provenance:{max:'manual'},conflicts:[],unsupportedOrUnknown:[]};
- const f=fixture({styleResponse:async()=>Response.json({...success(),normalized,mode:'catalog',model:null,aiProcessing:false,aiSkipped:'no_eligible_catalog'})});await prepare(f);await submit(f);await submit(f);assert.match(status(f),/No AI check was confirmed.*No eligible products/);assert.ok(f.host.querySelector('.studio-effective-summary').querySelector('dl').children.some(n=>n.textContent.includes('From your choices')));
+ const f=fixture({styleResponse:async()=>Response.json({...success(),normalized,mode:'catalog',model:null,aiProcessing:false,aiSkipped:'no_eligible_catalog'})});await prepare(f);await submit(f);await submit(f);
+ // 84df52d: the empty-catalog explanation now reports sync completeness ("zero listings")
+ // instead of the older "No eligible products" wording.
+ assert.match(status(f),/No AI check was confirmed.*zero listings are shown/);assert.ok(f.host.querySelector('.studio-effective-summary').querySelector('dl').children.some(n=>n.textContent.includes('From your choices')));
 });
 test('duplicate suppressed; edit invalidates result/save and late response cannot restore them',async()=>{
  let finish;const f=fixture({styleResponse:()=>new Promise(r=>finish=r)});await prepare(f);await submit(f);await submit(f);await submit(f);assert.equal(f.styles().length,1);change(f.get('studio-request-prompt'),'red shirt up to $100');finish(Response.json({...success(),products:[{id:'stale'}]}));await tick();assert.equal(f.host.querySelector('.catalog-grid').children.length,0);assert.equal(f.host.querySelectorAll('button').find(n=>n.textContent==='Save this outfit').hidden,true);
@@ -97,8 +102,16 @@ test('save409 never replaces exact IDs or displays success',async()=>{
 test('late save failure cannot replace status or restore authority after an input edit',async()=>{
  let finish;const f=fixture({styleResponse:async req=>req.body.save?new Promise(r=>finish=r):Response.json({...success(),products:[{id:'exact-v',title:'shirt',price:50,currency:'USD'}]})});await prepare(f);await submit(f);await submit(f);const save=f.host.querySelectorAll('button').find(n=>n.textContent==='Save this outfit');const pending=save.onclick();await tick();change(f.get('studio-request-prompt'),'red shirt up to $100');const before=status(f);finish(Response.json({error:'secret'},{status:409}));await pending;assert.equal(status(f),before);assert.equal(save.hidden,true);assert.equal(f.styles().length,2);
 });
-test('conflicting budget offers deliberate resolution, preserves both originals and requires review before sending',async()=>{
- const f=fixture();await prepare(f);change(f.form.querySelector('input[type="number"]'),'80');await submit(f);assert.equal(f.styles().length,0);const choices=f.host.querySelector('.studio-resolution-choices');const choice=choices.children.find(n=>n.textContent.startsWith('Use manual choice'));assert.ok(choice);choice.click();assert.equal(f.styles().length,0);await submit(f);assert.equal(f.styles().length,0);await submit(f);assert.equal(f.styles().length,1);const input=f.styles()[0].body.studioRequest;assert.equal(input.prompt,'blue shirt up to $100');assert.equal(input.manualPreferences.max,'80');assert.equal(input.confirmedResolutions.max,'80');
+test('budget prompt/manual divergence intersects deliberately, preserves both originals and requires review before sending',async()=>{
+ const f=fixture();await prepare(f);change(f.form.querySelector('input[type="number"]'),'80');await submit(f);assert.equal(f.styles().length,0);
+ // Contract v2 (Patch A3): prompt∩manual is an intentional intersection, not a conflict.
+ // The review passes with the lower manual ceiling, offers no resolution buttons, and the
+ // deliberate second submit sends the envelope without any confirmed override.
+ const choices=f.host.querySelector('.studio-resolution-choices');assert.equal(choices.children.length,0);
+ assert.match(status(f),/deliberately submit/);
+ await submit(f);assert.equal(f.styles().length,1);const input=f.styles()[0].body.studioRequest;assert.equal(input.prompt,'blue shirt up to $100');assert.equal(input.manualPreferences.max,'80');assert.equal(input.confirmedResolutions.max,undefined);
+ // Summary shows the combined ceiling with its intersection provenance label.
+ const summary=f.host.querySelector('.studio-effective-summary');assert.ok(summary.querySelector('dl').children.some(n=>n.textContent.includes('Combined from your request and choices')), 'intersection provenance rendered');
 });
 
 for(const stage of ['session','capability'])for(const ai of [false,true])test(`Q-TRANSPORT-01: edit during initial ${stage} permits deliberate ${ai?'AI':'catalog'} after eligible discovery`,async()=>{

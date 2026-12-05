@@ -42,18 +42,23 @@ test('rights, private audience, expiry, unavailable/currency and variant identit
  assert.ok(mapCatalog({...row(normal),is_public:false},{privateInventory:true}));
  assert.equal(mapCatalog({...row(invalid[0][1]),is_public:false},{privateInventory:true}),null);
 });
-test('actual search, revalidation and staff/public retrieval withhold wrong destination without retry/fallback',async()=>{
+test('actual search, revalidation and staff/public retrieval fail closed outside Production without retry/fallback',async()=>{
  const saved={...process.env},fetcher=globalThis.fetch;let reads=0;
  try{
  Object.assign(process.env,{VERCEL_ENV:'preview',MATCHLATCH_SUPABASE_URL:'https://fixture.supabase.co',MATCHLATCH_SUPABASE_PUBLISHABLE_KEY:'sb_publishable_fixture'});
- globalThis.fetch=async(url,options={})=>{const u=String(url);assert.ok(u.startsWith('https://fixture.supabase.co/rest/v1/'));if(u.includes('matchlatch_catalog_staff?'))return Response.json([{role:'catalog'}]);reads++;return Response.json([row(invalid[3][1]),row(normal)]);};
- const search=await searchAwin({slot:'shirt',q:'shirt',max:20});assert.equal(search.length,1);assert.equal(search[0].url,normal);
- assert.equal((await searchAwin({slot:'shirt',q:'shirt',max:19})).length,0);
- assert.equal((await verifyAwin({id:'awin:117849:fixture',variant:'awin:117849:11',max:20})).url,normal);
+ globalThis.fetch=async(url,options={})=>{reads++;throw new Error('unexpected downstream request: '+String(url));};
+ // 84df52d / b94a468 "feed-catalog rejection outside Production": awin_public_catalog and
+ // awin_staff_access are deferred purposes and public feed retrieval is rejected outside
+ // Production, so search/revalidation/staff/public retrieval perform zero reads instead of
+ // returning (or leaking) rows for the wrong destination. Row-level destination withholding
+ // remains covered by the mapProduct/mapCatalog/validateProduct boundary tests above.
+ assert.deepEqual(await searchAwin({slot:'shirt',q:'shirt',max:20}),[]);
+ assert.deepEqual(await searchAwin({slot:'shirt',q:'shirt',max:19}),[]);
+ assert.equal(await verifyAwin({id:'awin:117849:fixture',variant:'awin:117849:11',max:20}),null);
  assert.equal(await verifyAwin({id:'awin:117849:fixture',variant:'awin:117849:12',max:20}),null);
- assert.equal((await retrieveCatalog()).length,1);
- globalThis.fetch=async(url)=>{assert.ok(String(url).startsWith('https://fixture.supabase.co/rest/v1/'));if(String(url).includes('matchlatch_catalog_staff?'))return Response.json([{role:'catalog'}]);reads++;return Response.json([{...row(invalid[3][1]),is_public:false},{...row(normal),is_public:false}]);};
- assert.equal((await retrieveCatalog({privateInventory:true,account:{user:{id:'synthetic'},token:'synthetic'}})).length,1);assert.equal(reads,6);
+ await assert.rejects(()=>retrieveCatalog(),/Catalog unavailable/);
+ await assert.rejects(()=>retrieveCatalog({privateInventory:true,account:{user:{id:'synthetic'},token:'synthetic'}}),/Staff access required/);
+ assert.equal(reads,0);
  }finally{process.env=saved;globalThis.fetch=fetcher;}
 });
 
@@ -107,14 +112,18 @@ test('safe escaped product identity remains byte-exact',()=>{
  assert.equal(mapProduct({...row(tracking),product_url}).merchantProductUrl,product_url);
  assert.equal(mapProduct({...row(''),product_url}).url,product_url);
 });
-test('actual search/revalidation and staff retrieval exclude encoded unsafe rows',async()=>{
- const saved={...process.env},fetcher=globalThis.fetch;
+test('actual search/revalidation and staff retrieval never read encoded unsafe rows',async()=>{
+ const saved={...process.env},fetcher=globalThis.fetch;let reads=0;
  try{
  Object.assign(process.env,{VERCEL_ENV:'preview',MATCHLATCH_SUPABASE_URL:'https://fixture.supabase.co',MATCHLATCH_SUPABASE_PUBLISHABLE_KEY:'sb_publishable_fixture'});
- globalThis.fetch=async url=>{assert.ok(String(url).startsWith('https://fixture.supabase.co/rest/v1/'));if(String(url).includes('matchlatch_catalog_staff?'))return Response.json([{role:'catalog'}]);return Response.json(unsafeEncoded.map(product_url=>({...row(''),product_url})));};
+ globalThis.fetch=async url=>{reads++;throw new Error('unexpected downstream request: '+String(url));};
+ // 84df52d / b94a468: the read paths are dead outside Production, so encoded-unsafe rows
+ // cannot be read at all; per-URL exclusion stays covered by the "encoded unsafe withheld
+ // at all boundaries" tests above.
  assert.deepEqual(await searchAwin({slot:'shirt',q:'shirt',max:20}),[]);
  assert.equal(await verifyAwin({id:'awin:117849:fixture',variant:'awin:117849:11',max:20}),null);
- assert.deepEqual(await retrieveCatalog(),[]);
- assert.deepEqual(await retrieveCatalog({privateInventory:true,account:{user:{id:'synthetic'},token:'synthetic'}}),[]);
+ await assert.rejects(()=>retrieveCatalog(),/Catalog unavailable/);
+ await assert.rejects(()=>retrieveCatalog({privateInventory:true,account:{user:{id:'synthetic'},token:'synthetic'}}),/Staff access required/);
+ assert.equal(reads,0);
  }finally{process.env=saved;globalThis.fetch=fetcher;}
 });

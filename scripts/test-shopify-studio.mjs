@@ -4,6 +4,10 @@ import {collectShopify,parseDiscoveryRequest,discoverProducts,catalog,validateRe
 import {discoveryFixtures,discoveryFixtureTransport} from '../lib/discovery-fixtures.mjs';
 import {GET as shop} from '../api/shop.mjs';
 import {POST as style} from '../api/style.mjs';
+import {installSyntheticTestBindingHookOnce,sha256Hex} from '../lib/customer-target-selector.mjs';
+const syntheticBinding={bindingId:'synthetic-shopify-studio-binding-v1',environment:'preview',projectRef:'fixture',supabaseUrl:'https://fixture.supabase.co',publishableKeySha256:sha256Hex('sb_publishable_fixture'),serviceKeySha256:sha256Hex('sb_secret_mockonly'),allowedPurposes:['customer_public','customer_accounting_rpc']};
+installSyntheticTestBindingHookOnce({getActiveBinding:()=>syntheticBinding,isBrandedSyntheticBinding:b=>b===syntheticBinding});
+let ipSerial=0;const xfwd=()=>({'x-vercel-forwarded-for':'192.0.2.4'+(ipSerial++)});
 const fixture=()=>{const p=discoveryFixtures().products[0];p.variants=p.variants.slice(0,1);return p;};
 const input=(p=fixture())=>({products:[p]});
 test('six product types and trainers use the same deterministic discovery pipeline',async()=>{
@@ -52,14 +56,14 @@ test('recommendation IDs are limited to qualifying supplied variants, without du
 });
 test('demo is Preview-only and makes zero network, database or model requests for every role',async()=>{
  const env={...process.env},f=globalThis.fetch;let calls=0;process.env.VERCEL_ENV='preview';globalThis.fetch=async()=>{calls++;throw Error('External calls forbidden');};
- try{for(const role of ['guest','customer','owner']){const r=await shop(new Request('https://demo.test/api/shop?mode=studio-demo&q=black+sneaker+under+$100&max=200',{headers:{'x-forwarded-for':role,...(role!=='guest'?{authorization:'Bearer '+role}: {})}}));assert.equal(r.status,200);assert.equal(r.headers.get('cache-control'),'no-store');const d=await r.json();assert.equal(d.items.length,1);assert.equal(d.permissions.liveDiscovery,false);assert.equal(d.model,null);assert.ok(d.items.every(p=>p.fixture));}
- assert.equal(calls,0);assert.equal((await shop(new Request('https://demo.test/api/shop?mode=studio-demo&q=watch&save=1'))).status,403);process.env.VERCEL_ENV='production';assert.equal((await shop(new Request('https://demo.test/api/shop?mode=studio-demo&q=watch'))).status,404);assert.equal(calls,0);
+ try{for(const role of ['guest','customer','owner']){const r=await shop(new Request('https://demo.test/api/shop?mode=studio-demo&q=black+sneaker+under+$100&max=200',{headers:{'x-forwarded-for':role,...xfwd(),...(role!=='guest'?{authorization:'Bearer '+role}: {})}}));assert.equal(r.status,200);assert.equal(r.headers.get('cache-control'),'no-store');const d=await r.json();assert.equal(d.items.length,1);assert.equal(d.permissions.liveDiscovery,false);assert.equal(d.model,null);assert.ok(d.items.every(p=>p.fixture));}
+ assert.equal(calls,0);assert.equal((await shop(new Request('https://demo.test/api/shop?mode=studio-demo&q=watch&save=1',{headers:xfwd()}))).status,403);process.env.VERCEL_ENV='production';assert.equal((await shop(new Request('https://demo.test/api/shop?mode=studio-demo&q=watch',{headers:xfwd()}))).status,404);assert.equal(calls,0);
  }finally{process.env=env;globalThis.fetch=f;}
 });
 test('Studio rejects live Shopify and fixture model/save attempts before catalog/quota/model calls',async()=>{
- const env={...process.env},f=globalThis.fetch;Object.assign(process.env,{VERCEL_ENV:'preview',MATCHLATCH_SUPABASE_URL:'https://fixture.supabase.co',MATCHLATCH_SUPABASE_PUBLISHABLE_KEY:'sb_publishable_fixture'});let calls=0;
- try{globalThis.fetch=async url=>{calls++;if(String(url).endsWith('/auth/v1/user'))return Response.json({id:'fixture-customer',email_confirmed_at:'2026-10-11'});throw Error('Unauthorized external call');};
- for(const source of ['shopify','fixture']){const r=await style(new Request('https://demo.test/api/style',{method:'POST',headers:{authorization:'Bearer '+'a'.repeat(60),'x-forwarded-for':source},body:JSON.stringify({source,query:'black sneaker',consent:true,ai:true,save:true,candidates:discoveryFixtures()})}));assert.equal(r.status,403);const d=await r.json();assert.equal(d.aiSkipped,'permission_unverified');assert.equal(d.model,null);}
+ const env={...process.env},f=globalThis.fetch;Object.assign(process.env,{VERCEL_ENV:'preview',MATCHLATCH_SUPABASE_URL:'https://fixture.supabase.co',MATCHLATCH_SUPABASE_PUBLISHABLE_KEY:'sb_publishable_fixture',SUPABASE_SERVICE_ROLE_KEY:'sb_secret_mockonly'});let calls=0;
+ try{globalThis.fetch=async url=>{const u=String(url);if(u.includes('/rpc/matchlatch_rate_limit_check'))return Response.json({allowed:true});calls++;if(u.endsWith('/auth/v1/user'))return Response.json({id:'fixture-customer',email_confirmed_at:'2026-10-11'});throw Error('Unauthorized external call');};
+  for(const source of ['shopify','fixture']){const r=await style(new Request('https://demo.test/api/style',{method:'POST',headers:{authorization:'Bearer '+'a'.repeat(60),'x-forwarded-for':source,...xfwd()},body:JSON.stringify({source,query:'black sneaker',consent:true,ai:true,save:true,candidates:discoveryFixtures()})}));assert.equal(r.status,403);const d=await r.json();assert.equal(d.aiSkipped,'permission_unverified');assert.equal(d.model,null);}
  assert.equal(calls,2);assert.equal(STUDIO_PERMISSIONS.commercialDisplay,'unverified');
  }finally{process.env=env;globalThis.fetch=f;}
 });

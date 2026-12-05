@@ -112,6 +112,10 @@ test('approved internal Shopify store saved looks retain product title, image an
   ]
  };
  const cache=new Map([['matchlatch-cloud-cache-v1-owner-1',JSON.stringify({state:{looks:[lookPayload]},pending:[]})]]),writes=[];let shown,sync;
+ // Fixture clock: run inside the approved-sample retention window (cap 2026-11-20T20:00Z),
+ // which has lapsed since this test was written; approval-window expiry itself is asserted
+ // explicitly in the scoped-restoration test below.
+ const realNow=Date.now;Date.now=()=>Date.parse('2026-11-15T12:00:00Z');
  try{
   globalThis.window={MatchlatchCheckoutModel:model,addEventListener(){}};globalThis.document={addEventListener(){},visibilityState:'hidden'};
   globalThis.localStorage={getItem:k=>cache.get(k),setItem:(k,v)=>cache.set(k,v),removeItem:k=>cache.delete(k)};
@@ -128,7 +132,7 @@ test('approved internal Shopify store saved looks retain product title, image an
    assert.ok(p.productUrl?.startsWith('https://pfcdgt-is.myshopify.com/products/'));
   }
   assert.equal(writes.length,0);
- }finally{if(sync)await sync.setUser(null);for(const [k,v] of Object.entries(prior)){if(v===undefined)delete globalThis[k];else globalThis[k]=v;}}
+ }finally{Date.now=realNow;if(sync)await sync.setUser(null);for(const [k,v] of Object.entries(prior)){if(v===undefined)delete globalThis[k];else globalThis[k]=v;}}
 });
 
 test('scoped authorized restoration heals default-denied local cache while preserving revocations, duplicates and unknown/expired variants',async()=>{
@@ -220,6 +224,10 @@ test('scoped authorized restoration heals default-denied local cache while prese
  const activeRestoredRemote=makeLook('look-restore',{},{sourceState:{status:'available',rights:'retained',redacted:false,restoration:activeRestoration}});
  const cache=new Map([['matchlatch-cloud-cache-v1-owner-1',JSON.stringify({state:{looks:[defaultDeniedLocal]},pending:[]})]]),writes=[];
  let shown,sync;
+ // Fixture clock: the approved-sample window (cap 2026-11-20T20:00Z) has lapsed since this
+ // test was written; run the pull inside it so authorized healing (and only that) applies.
+ // Expiry itself is asserted explicitly above with fixed `now` values.
+ const realNow=Date.now;Date.now=()=>Date.parse('2026-11-15T12:00:00Z');
  try{
   globalThis.window={MatchlatchCheckoutModel:model,addEventListener(){}};globalThis.document={addEventListener(){},visibilityState:'hidden'};
   globalThis.localStorage={getItem:k=>cache.get(k),setItem:(k,v)=>cache.set(k,v),removeItem:k=>cache.delete(k)};
@@ -234,7 +242,7 @@ test('scoped authorized restoration heals default-denied local cache while prese
   assert.equal(shown.looks[0].pieces[0].sourceState.redacted,false);
   assert.deepEqual(shown.looks[0].pieces[0].sourceState.restoration,activeRestoration);
   assert.equal(writes.length,0);
- }finally{if(sync)await sync.setUser(null);for(const [k,v] of Object.entries(prior)){if(v===undefined)delete globalThis[k];else globalThis[k]=v;}}
+ }finally{Date.now=realNow;if(sync)await sync.setUser(null);for(const [k,v] of Object.entries(prior)){if(v===undefined)delete globalThis[k];else globalThis[k]=v;}}
 });
 
 test('W01 D1/D2/D3 and P1/P2/P3: durable original preservation in recovery snapshot, late-pull ACK protection, and conflict-upload blocking',async()=>{

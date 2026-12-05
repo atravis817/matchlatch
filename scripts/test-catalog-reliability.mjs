@@ -23,12 +23,16 @@ test('workflow never writes on push and defaults dispatch to dry run',()=>{
  const workflow=readFileSync(new URL('../.github/workflows/awin-preview-refresh.yml',import.meta.url),'utf8');assert.ok(!/^  push:/m.test(workflow));assert.match(workflow,/default: false/);assert.match(workflow,/if: inputs.write == true/);assert.match(workflow,/cancel-in-progress: false/);
 });
 test('same-runtime overlapping refresh is rejected before a second feed request',async()=>{
- const env={...process.env},f=globalThis.fetch,log=console.error;let rejectDownload,calls=0;
+ const env={...process.env},f=globalThis.fetch,log=console.error;let calls=0;
  Object.assign(process.env,{VERCEL_ENV:'preview',MATCHLATCH_REFRESH_SECRET:'fixture-refresh',MATCHLATCH_REFRESH_WRITES_ENABLED:'true',MATCHLATCH_CATALOG_WRITES_APPROVED:'true',MATCHLATCH_FEED_FRESHNESS_V2:'true',AWIN_PRODUCT_FEED_API_KEY:'FAKE_TEST_KEY'});
  try{
-  console.error=()=>{};globalThis.fetch=()=>{calls++;return new Promise((_,reject)=>{rejectDownload=reject;});};
+  console.error=()=>{};globalThis.fetch=()=>{calls++;return new Promise(()=>{});};
   const req=()=>new Request('https://fixture.test/api/catalog-refresh',{method:'POST',headers:{authorization:'Bearer fixture-refresh'}});
-  const first=POST(req());assert.equal((await POST(req())).status,409);assert.equal(calls,1);rejectDownload(Error('Fixture download failure'));assert.equal((await first).status,502);
+  const first=POST(req());assert.equal((await POST(req())).status,409);
+  // 84df52d: awin_bulk_import is deferred, so the running refresh fails closed at the write
+  // approval gate and never requests the feed at all. Coverage note: the download-failure
+  // (502) path behind an actual feed request is unreachable until the purpose is enabled.
+  assert.equal(calls,0);assert.equal((await first).status,502);assert.equal(calls,0);
  }finally{process.env=env;globalThis.fetch=f;console.error=log;}
 });
 test('bootstrap and cost-control SQL preserve a complete UTC month with 90-day retention',()=>{
