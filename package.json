@@ -6,6 +6,7 @@
     "node": ">=20.0.0"
   },
   "dependencies": {
+    "@electric-sql/pglite": "^0.6.1",
     "@supabase/supabase-js": "2.119.2"
   },
   "scripts": {
