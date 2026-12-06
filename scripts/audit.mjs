@@ -26,9 +26,9 @@ const auth=file("api/auth-config.mjs");
 const sql=file("supabase/setup.sql");
 const agent=JSON.parse(file("ucp-agent.json"));
 const inline=[...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].filter(m=>!m[0].includes('type="application/ld+json"')).map(m=>m[1]).filter(Boolean);
-check(inline.length===2,"Early appearance boot and Studio logic are separate");
+check(inline.length===3,"Appearance, recovery redirect and Studio logic are separate");
 for(const [name,source] of [
-  ["Appearance initializer",inline[0]],["Studio initializer",inline[1]],
+  ["Appearance initializer",inline[0]],["Recovery redirect",inline[1]],["Studio initializer",inline[2]],
   ["library.js",library],["outfit-tree.js",tree],["retailer-match.js",retailerMatch],
   ["app-shell.js",file("app-shell.js")],["flow-pages.js",file("flow-pages.js")],
   ["savings.js",file("savings.js")],["camera.js",camera]
