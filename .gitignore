@@ -3,6 +3,16 @@
 .env.*
 !.env.example
 
+# Key and certificate material — never commit
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Supabase CLI local state
+supabase/.temp/
+supabase/.branches/
+
 # Vercel local project settings
 .vercel/
 

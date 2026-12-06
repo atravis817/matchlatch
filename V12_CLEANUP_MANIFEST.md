@@ -6,6 +6,10 @@ Base: `3d53abaff0dc02ea9e6239158ef2e80b3c8be89d` (= `origin/main`, "Reconcile re
 Worktree: `/Users/at914/orca/workspaces/matchlatch-repo/ondine`
 Recorded: 2026-12-06T13:04Z, Node v26.13.1, macOS (darwin), git worktree of `atravis817/matchlatch`
 
+> Phases D–F (remediation, verification and the release-readiness classification) are recorded in
+> `V12_FINAL_VERIFICATION_REPORT.md`. This manifest remains the Phases A–C record and is not
+> rewritten by the later phases.
+
 Merge to `main`, deployment, Production/Preview ref movement, and scheduler or
 credential changes are **out of scope for this branch** and were not performed.
 
