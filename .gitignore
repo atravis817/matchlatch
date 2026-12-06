@@ -22,3 +22,25 @@ Thumbs.db
 
 # Temporary local audit files
 *.tmp
+
+# Local SQL test runtime and database artifacts (never commit)
+.pglite/
+*.sqlite
+*.sqlite3
+*.db
+*.dump
+
+# Local archives and scratch output
+*.tgz
+*.tar
+*.tar.gz
+*.zip
+tmp/
+.cache/
+
+# Browser automation output
+test-results/
+playwright-report/
+
+# Editor workspace files
+*.code-workspace
