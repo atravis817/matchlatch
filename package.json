@@ -7,5 +7,10 @@
   },
   "dependencies": {
     "@supabase/supabase-js": "2.119.2"
+  },
+  "scripts": {
+    "sync": "bash scripts/sync-public.sh",
+    "test": "node --test scripts/test-*.mjs",
+    "predeploy": "bash scripts/sync-public.sh"
   }
 }
