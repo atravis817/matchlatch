@@ -57,9 +57,6 @@ const schema = {
 };
 
 export async function POST(request) {
-  if (process.env.VERCEL_ENV !== "preview") {
-    return json({ error: "Preview photo styling is disabled outside preview deployments." }, 403);
-  }
   const hold=paidAIUnavailable();
   if(hold)return json({error:hold.message,code:hold.code,aiProcessing:false,model:null},hold.status);
   if (process.env.MATCHLATCH_SHOPIFY_FIRST_PHASE === "true") {
@@ -327,7 +324,6 @@ export async function POST(request) {
 }
 
 export function GET(request) {
-  if (process.env.VERCEL_ENV !== "preview") return json({ error: "Not found" }, 404);
   if (request && !allowRequest(request, "analyze-status", 20)) return json({ error: "Rate limited" }, 429);
   const hold=paidAIUnavailable();
   if(hold)return json({status:"accounting_unavailable",code:hold.code,message:hold.message,ready:false,aiProcessing:false},hold.status);

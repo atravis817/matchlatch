@@ -22,3 +22,5 @@ Thumbs.db
 
 # Temporary local audit files
 *.tmp
+.vercel
+.env*
