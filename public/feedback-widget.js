@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const RECIPIENT = "support@matchlatch.company";
+  const RECIPIENT = "admin@matchlatch.company";
   const TICKET_ID_RE = /^ML-FB-\d{8}-[A-F0-9]{8}$/;
   const CATEGORIES = [
     ["bug", "Bug or broken feature"],
