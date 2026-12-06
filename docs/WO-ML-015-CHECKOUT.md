@@ -1,5 +1,7 @@
 # WO-ML-015 — Merchant checkout and unified review
 
+> **Status update (2026-12-06):** Checkout is now enabled on Production via env-var controls (MATCHLATCH_CHECKOUT_ENABLED=true). Live cart test passed on Preview (quote_ready, checkout URL returned, stopped before order). Sam formal verdict: PASS at 35b2ddb. The NO-GO below reflects the original October work order scope, not the current V1.2 state.
+
 Release recommendation: **NO-GO for Production or live shopper checkout activation.** Code and isolated tests are prepared for authorized Preview review. Existing usability-beta restrictions remain enabled. No Production merge/deployment, payment, order, database migration or merchant-setting change is authorized.
 
 ## Baseline and branch

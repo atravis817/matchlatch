@@ -1,6 +1,8 @@
 # WO-ML-015 — Verification and release-readiness report
 
-Date: October 13, 2026 (America/New_York). **Production recommendation: NO-GO.** Checkout code is implemented and ready for authorized Preview QA. The full workstream acceptance gate remains incomplete because fresh browser, customer and provider verification is blocked.
+Date: October 13, 2026 (America/New_York). **Production recommendation: NO-GO.**
+
+> **Status update (2026-12-06):** Checkout is now enabled on Production via env-var controls. Live cart test passed. Sam formal verdict: PASS at 35b2ddb. The NO-GO below reflects the original October work order scope, not the current V1.2 state. Checkout code is implemented and ready for authorized Preview QA. The full workstream acceptance gate remains incomplete because fresh browser, customer and provider verification is blocked.
 
 ## Delivery references
 
