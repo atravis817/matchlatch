@@ -8,7 +8,66 @@
   <meta name="description" content="Our mission at MATCHLATCH: simpler, smarter, more accessible clothes shopping for everyday people.">
   <title>About Us — MATCHLATCH</title>
   <link rel="icon" type="image/svg+xml" href="/logo-mark.svg">
-  <script src="/index-boot-head.js"></script>
+  <script>
+    (function(){
+      "use strict";
+      const key="matchlatch-appearance-v1";
+      const allowed=["system","light","dark"];
+      // Same-tab navigation carries appearance only, never account identity or data.
+      const sessionKey="matchlatch-appearance-session-v1";
+      let preference="system";
+      try{const saved=sessionStorage.getItem(sessionKey);if(allowed.includes(saved))preference=saved;}catch{}
+      let accountId=null;
+      // Appearance changes by signed-out visitors are session-only; signed-in choices are account-scoped on this device.
+      const device=()=>window.matchMedia?.("(prefers-color-scheme: dark)")?.matches?"dark":"light";
+      const update=()=>{
+        try{sessionStorage.setItem(sessionKey,preference);}catch{}
+        const theme=preference==="system"?device():preference;
+        document.documentElement.setAttribute("data-theme",theme);
+        document.documentElement.style.colorScheme=theme;
+        const meta=document.querySelector('meta[name="theme-color"]');
+        if(meta)meta.content=theme==="dark"?"#141714":"#f8f8f6";
+      };
+      window.MatchlatchAppearance={
+        get:()=>preference,
+        effective:()=>document.documentElement.getAttribute("data-theme"),
+        set:next=>{
+          if(!allowed.includes(next))return;
+          preference=next;
+          if(accountId)try{localStorage.setItem(key+"-"+accountId,next);}catch{}
+          update();
+          window.dispatchEvent(new CustomEvent("matchlatch:appearance",{detail:{preference,effective:window.MatchlatchAppearance.effective()}}));
+        }
+      };
+      update();
+      window.addEventListener("pageshow",()=>{
+        try{const saved=sessionStorage.getItem(sessionKey);if(allowed.includes(saved))preference=saved;}catch{}
+        update();
+      });
+      window.addEventListener("matchlatch:auth-user",event=>{
+        accountId=event.detail?.user?.id||null;
+        preference="system";
+        if(accountId)try{
+          const stored=localStorage.getItem(key+"-"+accountId);
+          if(allowed.includes(stored))preference=stored;
+        }catch{}
+        update();
+        window.dispatchEvent(new CustomEvent("matchlatch:appearance",{detail:{preference,effective:window.MatchlatchAppearance.effective()}}));
+      });
+      try{
+        const media=window.matchMedia?.("(prefers-color-scheme: dark)");
+        const onSystemChange=()=>{
+          if(preference!=="system")return;
+          update();
+          window.dispatchEvent(new CustomEvent("matchlatch:appearance",{
+            detail:{preference,effective:window.MatchlatchAppearance.effective()}
+          }));
+        };
+        if(media?.addEventListener)media.addEventListener("change",onSystemChange);
+        else if(media?.addListener)media.addListener(onSystemChange);
+      }catch{}
+    })();
+  </script>
   <style>
     :root{color-scheme:light;--bg:#f8f8f6;--ink:#191a19;--muted:#555e54;--line:#cbd2c9;--header:rgba(248,248,246,.9);--panel:#fff;font-family:Inter,"Helvetica Neue",Arial,system-ui,sans-serif}
     :root[data-theme="dark"]{color-scheme:dark;--bg:#141714;--ink:#eef3ed;--muted:#b4c0b3;--line:#3b483d;--header:rgba(32,38,32,.9);--panel:#202620}
