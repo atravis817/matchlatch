@@ -492,11 +492,11 @@ function launch(){
    form.append(section("Your details"),field("first","First name","text",true),field("last","Last name"),field("email","Email","email",true),field("password","Create password","password",true));
    const hint=document.createElement("p");hint.className="ml-account-hint";hint.textContent="Your wardrobe stays private. Add style details or skip the optional 20-question Style Personality Test until later.";
    form.append(hint);
-   const go=btn("Create account & email verification code","submit");go.className="ml-account-primary";form.append(go);
+   const go=btn("Create account & send confirmation email","submit");go.className="ml-account-primary";form.append(go);
    extra.append(quizButton,quizWrap,switchMode);switchMode.textContent="Already have an account? Log in";
   }else if(mode==="verify"){
    h.textContent="Verify your email";
-   const notice=document.createElement("p");notice.textContent="Enter the one-time code sent to "+pendingEmail+".";
+   const notice=document.createElement("p");notice.textContent="Open the confirmation link we sent to "+pendingEmail+" to finish creating your account. If the email shows a code instead, enter it below.";
    form.append(notice,field("otp","Email verification code","text",true));
    const go=btn("Verify email","submit");go.className="ml-account-primary";form.append(go);
    extra.append(switchMode);switchMode.textContent="Back to login";
@@ -755,7 +755,7 @@ function launch(){
      pendingAuthCancellation=null;
      if(op.preserveSignupDraft){pendingAnswers={...op.draftAnswers};pendingDirty=true;}
      mode="verify";drawForm();
-     setStatus("Check your inbox for the one-time verification code.");
+     setStatus("Check your inbox for the confirmation email.");
     }
    }else if(mode==="verify"){
     const op=beginAuthOp("verify",{expectedEmail:pendingEmail,expectedUserId:pendingSignupUserId,preserveSignupDraft:true});activeOp=op;

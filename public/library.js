@@ -2748,6 +2748,25 @@
       if(inFlightAuthTransition?.promise===transitionPromise)inFlightAuthTransition=null;
     }
   }
+  // The Confirm sign-up email links to Supabase's /verify endpoint, which
+  // redirects back here with token_hash + type in the query. The Free-plan
+  // template cannot carry {{ .Token }}, so the link is the only path a user gets.
+  const VERIFY_TYPES=new Set(["email","sms","phone_change","email_change","email_change_current","email_change_new","recovery","invite","magiclink"]);
+  async function consumeVerificationParams(supabaseClient){
+    const params=new URLSearchParams(window.location.search);
+    const strip=()=>{["token_hash","type","error","error_code","error_description"].forEach(key=>params.delete(key));window.history.replaceState(window.history.state,"",window.location.pathname+(params.toString()?"?"+params:"")+window.location.hash);};
+    const tokenHash=params.get("token_hash"),type=params.get("type");
+    if(tokenHash&&type&&VERIFY_TYPES.has(type)){
+      const {error}=await supabaseClient.auth.verifyOtp({token_hash:tokenHash,type});
+      if(error)console.warn("Account verification:",error.message);
+      strip();
+      return;
+    }
+    if(params.get("error")||params.get("error_code")||params.get("error_description")){
+      console.warn("Account verification:",params.get("error_description")||params.get("error_code")||params.get("error"));
+      strip();
+    }
+  }
   async function initAuth() {
     let sessionRevision=0;
     try{
@@ -2763,6 +2782,7 @@
         auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:true,...(cfg.passkeysEnabled?{experimental:{passkey:true}}:{})}
       });
       window.MatchlatchAuth={client:supabase,getUser:()=>supabase.auth.getUser(),passkeysEnabled:cfg.passkeysEnabled===true};
+      await consumeVerificationParams(supabase);
       window.dispatchEvent(new Event("matchlatch:auth-ready"));
       let cloudSyncEventSeq=0;
       cloudAdapter=cloudModule.createCloudSync(supabase,{
